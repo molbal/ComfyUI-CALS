@@ -1,0 +1,65 @@
+version: 1
+
+server:
+  prefix: /cals
+  default_model: qwen3-8b
+
+models:
+  qwen3-8b:
+    file: Qwen3-8B-Q4_K_M.gguf
+    chat_format: null
+    runtime:
+      n_ctx: 24576
+      n_gpu_layers: -1
+      main_gpu: 0
+      n_batch: 2048
+      n_ubatch: 512
+      n_threads: null
+      n_threads_batch: null
+      flash_attn: true
+      offload_kqv: true
+      use_mmap: true
+      use_mlock: false
+      type_k: null
+      type_v: null
+      verbose: false
+    sampling:
+      temperature: 0.6
+      top_p: 0.9
+      top_k: 20
+      min_p: 0.0
+      typical_p: 1.0
+      repeat_penalty: 1.05
+      repeat_last_n: 64
+      presence_penalty: 0.0
+      frequency_penalty: 0.0
+      seed: null
+      max_tokens: 8192
+      stop: []
+    speculative:
+      mode: draft_model
+      model: qwen3-0.6b
+      num_pred_tokens: 4
+      max_ngram_size: 2
+      top_k: 1
+
+  qwen3-0.6b:
+    file: Qwen3-0.6B-BF16.gguf
+    chat_format: null
+    runtime:
+      n_ctx: 24576
+      n_gpu_layers: -1
+      main_gpu: 0
+      n_batch: 2048
+      n_ubatch: 512
+      n_threads: null
+      n_threads_batch: null
+      flash_attn: true
+      offload_kqv: true
+      use_mmap: true
+      use_mlock: false
+      type_k: null
+      type_v: null
+      verbose: false
+    speculative:
+      mode: off

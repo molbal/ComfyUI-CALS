@@ -4,7 +4,7 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterable, Mapping
 
 import yaml
@@ -49,6 +49,10 @@ _SPECULATIVE_DEFAULTS = {
     "num_pred_tokens": 8,
     "max_ngram_size": 2,
     "top_k": 1,
+}
+_MULTIMODAL_DEFAULTS = {
+    "projector": None,
+    "use_gpu": True,
 }
 
 
@@ -132,12 +136,19 @@ class SpeculativeConfig:
 
 
 @dataclass(frozen=True)
+class MultimodalConfig:
+    projector: str | None
+    use_gpu: bool
+
+
+@dataclass(frozen=True)
 class ModelConfig:
     file: str
     chat_format: str | None
     runtime: RuntimeConfig
     sampling: SamplingConfig
     speculative: SpeculativeConfig
+    multimodal: MultimodalConfig
 
 
 @dataclass(frozen=True)
@@ -279,13 +290,31 @@ def _parse_speculative(value: Any, name: str) -> SpeculativeConfig:
     )
 
 
+def _parse_multimodal(value: Any, name: str) -> MultimodalConfig:
+    raw = _mapping(value, name, set(_MULTIMODAL_DEFAULTS))
+    values = {**_MULTIMODAL_DEFAULTS, **raw}
+    projector = values["projector"]
+    if projector is not None:
+        projector = _validate_model_file(projector, f"{name}.projector")
+    return MultimodalConfig(
+        projector=projector,
+        use_gpu=_boolean(values["use_gpu"], f"{name}.use_gpu"),
+    )
+
+
 def _validate_model_file(value: Any, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise CalsConfigError(f"{name} must be a non-empty relative GGUF path.")
-    path = Path(value)
-    if path.is_absolute() or path.drive or path.root or ".." in path.parts or "." in path.parts:
+    posix_path = PurePosixPath(value)
+    windows_path = PureWindowsPath(value)
+    if (
+        posix_path.is_absolute()
+        or windows_path.is_absolute()
+        or windows_path.drive
+        or any(part in {".", ".."} for part in (*posix_path.parts, *windows_path.parts))
+    ):
         raise CalsConfigError(f"{name} must stay beneath a ComfyUI text_encoders root.")
-    if path.suffix.lower() != ".gguf":
+    if posix_path.suffix.lower() != ".gguf":
         raise CalsConfigError(f"{name} must name a .gguf file.")
     return value
 
@@ -320,7 +349,11 @@ def load_config(path: str | os.PathLike[str] | None = None) -> CalsConfig:
     for alias, value in models_raw.items():
         if not isinstance(alias, str) or not _ALIAS_RE.fullmatch(alias):
             raise CalsConfigError(f"Invalid model alias {alias!r}.")
-        model_raw = _mapping(value, f"models.{alias}", {"file", "chat_format", "runtime", "sampling", "speculative"})
+        model_raw = _mapping(
+            value,
+            f"models.{alias}",
+            {"file", "chat_format", "runtime", "sampling", "speculative", "multimodal"},
+        )
         chat_format = model_raw.get("chat_format")
         if chat_format is not None and not isinstance(chat_format, str):
             raise CalsConfigError(f"models.{alias}.chat_format must be a string or null.")
@@ -330,6 +363,7 @@ def load_config(path: str | os.PathLike[str] | None = None) -> CalsConfig:
             runtime=_parse_runtime(model_raw.get("runtime"), f"models.{alias}.runtime"),
             sampling=_parse_sampling(model_raw.get("sampling"), f"models.{alias}.sampling"),
             speculative=_parse_speculative(model_raw.get("speculative"), f"models.{alias}.speculative"),
+            multimodal=_parse_multimodal(model_raw.get("multimodal"), f"models.{alias}.multimodal"),
         )
 
     if default_model not in models:
@@ -361,24 +395,46 @@ def get_text_encoder_roots() -> list[Path]:
     return roots
 
 
-def resolve_model_path(config: CalsConfig, alias: str, roots: Iterable[Path] | None = None) -> Path:
-    try:
-        relative = Path(config.models[alias].file)
-    except KeyError as error:
-        raise KeyError(f"Unknown CALS model alias {alias!r}.") from error
+def _resolve_relative_path(
+    relative_file: str,
+    description: str,
+    roots: Iterable[Path],
+) -> Path:
+    relative = Path(relative_file)
     model_roots = [Path(root).resolve() for root in (roots if roots is not None else get_text_encoder_roots())]
     for root in model_roots:
         candidate = (root / relative).resolve()
         try:
             candidate.relative_to(root)
         except ValueError as error:
-            raise CalsConfigError(f"Model {alias!r} resolves outside text_encoders root {root}.") from error
+            raise CalsConfigError(f"{description} resolves outside text_encoders root {root}.") from error
         if candidate.is_file():
             return candidate
     searched = ", ".join(str(root / relative) for root in model_roots)
-    raise FileNotFoundError(f"Configured CALS model {alias!r} was not found at its exact path: {searched}.")
+    raise FileNotFoundError(f"Configured {description} was not found at its exact path: {searched}.")
+
+
+def resolve_model_path(config: CalsConfig, alias: str, roots: Iterable[Path] | None = None) -> Path:
+    try:
+        relative_file = config.models[alias].file
+    except KeyError as error:
+        raise KeyError(f"Unknown CALS model alias {alias!r}.") from error
+    model_roots = list(roots) if roots is not None else get_text_encoder_roots()
+    return _resolve_relative_path(relative_file, f"CALS model {alias!r}", model_roots)
+
+
+def projector_path_key(alias: str) -> str:
+    return f"{alias}:projector"
 
 
 def resolve_model_paths(config: CalsConfig, roots: Iterable[Path] | None = None) -> dict[str, Path]:
     model_roots = list(roots) if roots is not None else get_text_encoder_roots()
-    return {alias: resolve_model_path(config, alias, model_roots) for alias in config.models}
+    paths = {alias: resolve_model_path(config, alias, model_roots) for alias in config.models}
+    for alias, model in config.models.items():
+        if model.multimodal.projector is not None:
+            paths[projector_path_key(alias)] = _resolve_relative_path(
+                model.multimodal.projector,
+                f"CALS projector for {alias!r}",
+                model_roots,
+            )
+    return paths

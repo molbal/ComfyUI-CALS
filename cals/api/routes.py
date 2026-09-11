@@ -139,25 +139,35 @@ class OpenAIRoutes:
         return response
 
     async def chat_completions_handler(self, request: web.Request) -> web.StreamResponse:
+        queue_ticket = None
         try:
             parsed = parse_chat_request(await self._body(request))
             self.service.require_ready()
             self.service.resolve_alias(parsed.model)
+            queue_ticket = self.service.reserve_generation()
             if parsed.stream:
-                return await self._sse(request, self.service.stream_chat_completion(parsed))
-            return _json_response(await asyncio.to_thread(self.service.run_chat_completion, parsed))
+                return await self._sse(request, self.service.stream_chat_completion(parsed, queue_ticket))
+            return _json_response(
+                await asyncio.to_thread(self.service.run_chat_completion, parsed, queue_ticket)
+            )
         except Exception as error:
+            self.service.cancel_reservation(queue_ticket)
             return _error_response(error)
 
     async def completions_handler(self, request: web.Request) -> web.StreamResponse:
+        queue_ticket = None
         try:
             parsed = parse_completion_request(await self._body(request))
             self.service.require_ready()
             self.service.resolve_alias(parsed.model)
+            queue_ticket = self.service.reserve_generation()
             if parsed.stream:
-                return await self._sse(request, self.service.stream_text_completion(parsed))
-            return _json_response(await asyncio.to_thread(self.service.run_text_completion, parsed))
+                return await self._sse(request, self.service.stream_text_completion(parsed, queue_ticket))
+            return _json_response(
+                await asyncio.to_thread(self.service.run_text_completion, parsed, queue_ticket)
+            )
         except Exception as error:
+            self.service.cancel_reservation(queue_ticket)
             return _error_response(error)
 
 

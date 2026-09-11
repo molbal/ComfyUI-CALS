@@ -38,6 +38,18 @@ python -m pip install --upgrade --force-reinstall --no-cache-dir `
   --no-binary llama-cpp-python "llama-cpp-python>=0.3.16,<0.4"
 ```
 
+### Linux CUDA
+
+Install into the same virtual environment that runs ComfyUI. If a matching CUDA wheel is unavailable, build the binding against the installed CUDA toolkit:
+
+```bash
+CMAKE_ARGS="-DGGML_CUDA=on" FORCE_CMAKE=1 \
+  python -m pip install --upgrade --no-cache-dir \
+  --no-binary llama-cpp-python "llama-cpp-python>=0.3.16,<0.4"
+```
+
+The Linux build requires a C/C++ compiler, CMake, and the CUDA toolkit when GPU layers are enabled.
+
 When any configured model has `n_gpu_layers` other than `0`, CALS calls `llama_supports_gpu_offload()` at startup. A CPU-only binding leaves `/cals/health` unhealthy and generation returns a clear error instead of silently running on CPU.
 
 CALS logs startup failures, unhealthy health checks, and request-time service-unavailable errors through ComfyUI's logging. The dependency error includes the current Comfy Python executable and a CUDA wheel-channel command when PyTorch reports a CUDA version.
@@ -66,6 +78,9 @@ models:
   qwen3-8b:
     file: Qwen3-8B-Q4_K_M.gguf
     chat_format: null
+    multimodal:
+      projector: null
+      use_gpu: true
     runtime:
       n_ctx: 4096
       n_gpu_layers: -1
@@ -118,6 +133,8 @@ Keys beneath `models` are the complete API whitelist. Only aliases such as `qwen
 
 Each `file` is a relative path resolved against the roots returned by `folder_paths.get_folder_paths("text_encoders")`. CALS checks only that exact relative path. Absolute paths, `..`, symlink escapes, recursive scanning, case-insensitive matching, and first-model fallback are rejected. Add external model directories through ComfyUI's normal extra model paths so they become `text_encoders` roots.
 
+Models that use llama.cpp's MTMD multimodal support may set `multimodal.projector` to an exact relative mmproj GGUF path under the same registered roots. CALS constructs `MTMDChatHandler`, attaches it to the target `Llama` context, and includes the projector allocation in Comfy's whole-runtime residency accounting. `multimodal.use_gpu` defaults to `true`. Requests can then use OpenAI `image_url` message content, including data URIs. Projector selection and placement are YAML-only.
+
 ### Runtime settings
 
 | Key | Meaning |
@@ -156,6 +173,8 @@ Target and draft vocabularies, BOS/EOS token IDs, and context sizes are validate
 
 llama-cpp-python requires a full `n_ctx × vocabulary` score buffer for speculative decoding. This can consume several GiB of host RAM for large vocabularies, so the shipped speculative configuration uses a 4096-token context. Increase it only after accounting for that buffer as well as both models and KV caches.
 
+llama.cpp's DFlash draft format is a separate speculative architecture that consumes target hidden states and requires its native `draft-dflash` scheduler. `llama-cpp-python` 0.3.x does not expose that scheduler through the high-level API: its `LlamaDraftModel` callback receives only token IDs. CALS therefore does not accept DFlash GGUFs as `draft_model` and does not silently run them as ordinary autoregressive drafts.
+
 ## API
 
 With the default prefix:
@@ -171,6 +190,23 @@ With the default prefix:
 
 Chat and text completions support normal JSON responses and SSE streaming. Streams contain OpenAI-compatible chunks followed by `data: [DONE]`. CORS preflight is registered for every endpoint.
 
+Chat completions also accept OpenAI `tools` and `tool_choice`. CALS validates function-tool definitions and delegates template rendering, constrained named-tool arguments, and `tool_calls` response formatting to llama.cpp. Tool-result messages can be sent back with `role: tool` and their matching `tool_call_id`.
+
+For a model with `multimodal.projector` configured, image content follows the OpenAI shape:
+
+```json
+{
+  "model": "vision-model",
+  "messages": [{
+    "role": "user",
+    "content": [
+      {"type": "text", "text": "Describe this image."},
+      {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}
+    ]
+  }]
+}
+```
+
 ```powershell
 curl.exe http://127.0.0.1:8188/cals/v1/chat/completions `
   -H "Content-Type: application/json" `
@@ -179,20 +215,51 @@ curl.exe http://127.0.0.1:8188/cals/v1/chat/completions `
 
 Omit `model` to use `server.default_model`.
 
-## Residency and cancellation
+```json
+{
+  "model": "qwen3-8b",
+  "messages": [{"role": "user", "content": "What is the weather in Berlin?"}],
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "get_weather",
+      "description": "Get the weather for a city.",
+      "parameters": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"]
+      }
+    }
+  }],
+  "tool_choice": "auto"
+}
+```
 
-CALS keeps one target runtime and its optional draft runtime active. Requests are serialized. Repeated requests for the same alias reuse the same `Llama` context, allowing llama.cpp to reuse matching KV prefixes. Switching aliases closes both old contexts before loading the replacement.
+Use `stream: true` and disable client-side response buffering to receive text as llama.cpp produces it:
+
+```powershell
+curl.exe -N http://127.0.0.1:8188/cals/v1/chat/completions `
+  -H "Content-Type: application/json" `
+  -d '{"model":"qwen3-8b","messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
+Each generation prints `tqdm` progress for prompt processing and text generation in the ComfyUI console. The displayed rates come from llama.cpp's native per-context performance counters and are reported in tokens per second.
+
+## Queueing, residency, and cancellation
+
+CALS keeps one target runtime, its optional draft runtime, and its optional multimodal projector active. Requests are serialized. Repeated requests for the same alias reuse the same `Llama` context, allowing llama.cpp to reuse matching KV prefixes. Switching aliases closes the complete old runtime before loading the replacement.
 
 The active runtime is represented by a small Comfy model-patcher adapter registered with `comfy.model_management.load_models_gpu`. Consequently:
 
 - ComfyUI's normal `/free` path unloads CALS.
 - `POST /cals/v1/models/free` unloads CALS directly.
-- submitting a Comfy workflow sets the CALS stopping criterion, waits for the in-flight worker to release inference, then unloads CALS before queueing the workflow;
+- CALS generations enter ComfyUI's `PromptQueue` alongside workflows and run in queue order;
+- loading a CALS runtime first evicts every Comfy-managed model through `comfy.model_management.unload_all_models()`;
+- a CALS request waits while earlier workflows run, and later workflows wait for the active CALS generation;
+- the queue coordinator unloads all CALS target/draft contexts before handing any non-CALS item to the workflow executor;
 - ComfyUI shutdown closes the active target and draft contexts.
 
 llama.cpp owns its CUDA allocations as a whole. ComfyUI can evict the entire runtime but cannot stream individual llama.cpp layers through Comfy's low-VRAM patching.
-
-CALS refuses to load through Comfy's model manager while a workflow is queued or running. This prevents the API worker and Comfy executor from mutating shared residency state concurrently.
 
 ## Testing
 
@@ -216,4 +283,6 @@ python -m pytest custom_nodes\ComfyUI-CALS\tests\test_real_gguf.py -s
 - **Unhealthy: no GPU offload support**: reinstall a CUDA-enabled binding or intentionally set every `n_gpu_layers` to `0`.
 - **Configured model not found**: place the exact relative file under a configured `text_encoders` root. Do not use a full path in YAML.
 - **Draft mismatch**: use target and draft GGUFs with the same tokenizer vocabulary and BOS/EOS IDs, and configure the draft with at least the target context size.
-- **Workflow waits briefly**: CALS first signals the llama.cpp stopping criterion, then waits for the generation call to leave native code before closing CUDA contexts safely.
+- **DFlash draft**: this requires llama.cpp's native `draft-dflash` scheduler, which llama-cpp-python 0.3.x does not expose; do not configure it as an ordinary `draft_model`.
+- **Multimodal projector unavailable**: use a llama-cpp-python build that includes `MTMDChatHandler` and the native `mtmd` module, then verify the exact projector path is under a registered `text_encoders` root.
+- **Request appears idle**: CALS is waiting behind earlier work in ComfyUI's FIFO queue. It starts automatically when its queue ticket reaches the front.

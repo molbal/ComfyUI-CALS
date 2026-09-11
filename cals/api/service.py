@@ -6,12 +6,53 @@ import threading
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterator, Mapping
 
+from tqdm import tqdm
+
 from ..config import CalsConfig
 from ..errors import CalsUnavailableError
+from ..lifecycle import QueueTicket
 from .protocol import ChatCompletionRequest, CompletionRequest
 
 
 logger = logging.getLogger("cals.api.service")
+
+
+class GenerationProgress:
+    def __init__(self, runtime: Any, alias: str, max_tokens: int) -> None:
+        self.runtime = runtime
+        self.alias = alias
+        self.prompt_bar = tqdm(
+            desc=f"CALS {alias} prompt processing",
+            unit="tok",
+            dynamic_ncols=True,
+            leave=True,
+        )
+        self.generation_bar = tqdm(
+            total=max_tokens,
+            desc=f"CALS {alias} text generation",
+            unit="tok",
+            dynamic_ncols=True,
+            leave=True,
+        )
+        self.generated_tokens = 0
+        self.runtime.reset_performance()
+
+    def update(self) -> None:
+        performance = self.runtime.performance()
+        if performance.prompt_tokens > self.prompt_bar.n:
+            self.prompt_bar.total = performance.prompt_tokens
+            self.prompt_bar.update(performance.prompt_tokens - self.prompt_bar.n)
+        self.prompt_bar.set_postfix_str(f"{performance.prompt_tokens_per_second:.2f} tok/s")
+        delta = performance.generated_tokens - self.generated_tokens
+        if delta > 0:
+            self.generation_bar.update(delta)
+            self.generated_tokens = performance.generated_tokens
+        self.generation_bar.set_postfix_str(f"{performance.generation_tokens_per_second:.2f} tok/s")
+
+    def close(self) -> None:
+        self.update()
+        self.prompt_bar.close()
+        self.generation_bar.close()
 
 
 class OpenAIService:
@@ -62,7 +103,8 @@ class OpenAIService:
             self.require_ready()
         assert self.config is not None
         records = []
-        for alias, path in self.paths.items():
+        for alias in self.config.models:
+            path = self.paths[alias]
             stat = path.stat()
             records.append(
                 {
@@ -97,36 +139,58 @@ class OpenAIService:
         normalized["model"] = alias
         return normalized
 
-    def run_chat_completion(self, request: ChatCompletionRequest) -> dict[str, Any]:
+    def run_chat_completion(
+        self,
+        request: ChatCompletionRequest,
+        queue_ticket: QueueTicket | None = None,
+    ) -> dict[str, Any]:
         self.require_ready()
         alias = self.resolve_alias(request.model)
-        with self.manager.inference(alias) as (runtime, cancel_event):
-            response = runtime.target.create_chat_completion(
-                messages=request.messages,
-                stream=False,
-                model=alias,
-                logits_processor=runtime.cancellation_logits_processor(cancel_event),
-                **self._sampling(alias, request.sampling),
-            )
-            return self._normalize_response(response, alias)
+        sampling = self._sampling(alias, request.sampling)
+        with self.manager.inference(alias, queue_ticket=queue_ticket) as (runtime, cancel_event):
+            progress = GenerationProgress(runtime, alias, sampling["max_tokens"])
+            try:
+                response = runtime.target.create_chat_completion(
+                    messages=request.messages,
+                    tools=request.tools,
+                    tool_choice=request.tool_choice,
+                    stream=False,
+                    model=alias,
+                    logits_processor=runtime.cancellation_logits_processor(cancel_event),
+                    **sampling,
+                )
+                return self._normalize_response(response, alias)
+            finally:
+                progress.close()
 
-    def run_text_completion(self, request: CompletionRequest) -> dict[str, Any]:
+    def run_text_completion(
+        self,
+        request: CompletionRequest,
+        queue_ticket: QueueTicket | None = None,
+    ) -> dict[str, Any]:
         self.require_ready()
         alias = self.resolve_alias(request.model)
-        with self.manager.inference(alias) as (runtime, cancel_event):
-            response = runtime.target.create_completion(
-                prompt=request.prompt,
-                stream=False,
-                model=alias,
-                logits_processor=runtime.cancellation_logits_processor(cancel_event),
-                **self._sampling(alias, request.sampling),
-            )
-            return self._normalize_response(response, alias)
+        sampling = self._sampling(alias, request.sampling)
+        with self.manager.inference(alias, queue_ticket=queue_ticket) as (runtime, cancel_event):
+            progress = GenerationProgress(runtime, alias, sampling["max_tokens"])
+            try:
+                response = runtime.target.create_completion(
+                    prompt=request.prompt,
+                    stream=False,
+                    model=alias,
+                    logits_processor=runtime.cancellation_logits_processor(cancel_event),
+                    **sampling,
+                )
+                return self._normalize_response(response, alias)
+            finally:
+                progress.close()
 
     async def _stream(
         self,
         alias: str,
         create: Callable[[Any, Any], Iterator[dict[str, Any]]],
+        max_tokens: int,
+        queue_ticket: QueueTicket | None,
     ) -> AsyncIterator[dict[str, Any]]:
         self.require_ready()
         loop = asyncio.get_running_loop()
@@ -135,12 +199,17 @@ class OpenAIService:
 
         def worker() -> None:
             try:
-                with self.manager.inference(alias, request_cancel) as (runtime, cancel_event):
-                    for chunk in create(runtime, cancel_event):
-                        loop.call_soon_threadsafe(
-                            queue.put_nowait,
-                            ("chunk", self._normalize_response(chunk, alias)),
-                        )
+                with self.manager.inference(alias, request_cancel, queue_ticket) as (runtime, cancel_event):
+                    progress = GenerationProgress(runtime, alias, max_tokens)
+                    try:
+                        for chunk in create(runtime, cancel_event):
+                            progress.update()
+                            loop.call_soon_threadsafe(
+                                queue.put_nowait,
+                                ("chunk", self._normalize_response(chunk, alias)),
+                            )
+                    finally:
+                        progress.close()
             except Exception as error:
                 logger.exception("CALS streaming generation failed for %s: %s", alias, error)
                 loop.call_soon_threadsafe(queue.put_nowait, ("error", error))
@@ -160,24 +229,36 @@ class OpenAIService:
         finally:
             if thread.is_alive():
                 request_cancel.set()
+                if queue_ticket is not None and not queue_ticket.started.is_set():
+                    self.manager.cancel_reservation(queue_ticket)
                 await asyncio.to_thread(thread.join)
 
-    def stream_chat_completion(self, request: ChatCompletionRequest) -> AsyncIterator[dict[str, Any]]:
+    def stream_chat_completion(
+        self,
+        request: ChatCompletionRequest,
+        queue_ticket: QueueTicket | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
         alias = self.resolve_alias(request.model)
         sampling = self._sampling(alias, request.sampling)
 
         def create(runtime: Any, cancel_event: Any) -> Iterator[dict[str, Any]]:
             return runtime.target.create_chat_completion(
                 messages=request.messages,
+                tools=request.tools,
+                tool_choice=request.tool_choice,
                 stream=True,
                 model=alias,
                 logits_processor=runtime.cancellation_logits_processor(cancel_event),
                 **sampling,
             )
 
-        return self._stream(alias, create)
+        return self._stream(alias, create, sampling["max_tokens"], queue_ticket)
 
-    def stream_text_completion(self, request: CompletionRequest) -> AsyncIterator[dict[str, Any]]:
+    def stream_text_completion(
+        self,
+        request: CompletionRequest,
+        queue_ticket: QueueTicket | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
         alias = self.resolve_alias(request.model)
         sampling = self._sampling(alias, request.sampling)
 
@@ -190,13 +271,22 @@ class OpenAIService:
                 **sampling,
             )
 
-        return self._stream(alias, create)
+        return self._stream(alias, create, sampling["max_tokens"], queue_ticket)
+
+    def reserve_generation(self) -> QueueTicket | None:
+        self.require_ready()
+        return self.manager.reserve_generation()
+
+    def cancel_reservation(self, ticket: QueueTicket | None) -> None:
+        if self.manager is not None:
+            self.manager.cancel_reservation(ticket)
 
     def unload(self) -> bool:
         if self.manager is None:
             return False
         return self.manager.unload()
 
-    def preempt_for_workflow(self) -> None:
+    def close(self) -> bool:
         if self.manager is not None:
-            self.manager.preempt_for_workflow()
+            return self.manager.close()
+        return False

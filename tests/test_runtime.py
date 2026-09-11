@@ -11,7 +11,7 @@ import pytest
 
 from cals.draft import create_secondary_draft_model
 from cals.errors import CalsDependencyError, CalsRuntimeError
-from cals.runtime import LlamaRuntime, _install_hint, _prompt_lookup_class, create_runtime, validate_llama_cpp_install
+from cals.runtime import LlamaRuntime, _install_hint, _mtmd_chat_handler_class, _prompt_lookup_class, create_runtime, validate_llama_cpp_install
 from helpers import make_config
 
 
@@ -99,6 +99,28 @@ def test_secondary_draft_runtime_and_compatibility(tmp_path: Path) -> None:
     assert runtime.draft.closed
 
 
+def test_multimodal_projector_wires_chat_handler_and_size(tmp_path: Path) -> None:
+    config, paths = make_config(tmp_path, projector=True)
+    handlers: list[Any] = []
+
+    class FakeMTMDChatHandler:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            handlers.append(self)
+
+    FakeLlama.instances.clear()
+    with patch("cals.runtime._mtmd_chat_handler_class", return_value=FakeMTMDChatHandler):
+        runtime = create_runtime(config, "target", paths, FakeLlamaCpp)
+
+    assert runtime.target.kwargs["chat_handler"] is handlers[0]
+    assert handlers[0].kwargs == {
+        "clip_model_path": str(paths["target:projector"]),
+        "verbose": False,
+        "use_gpu": True,
+    }
+    assert runtime.model_size == sum(path.stat().st_size for path in paths.values())
+
+
 def test_incompatible_draft_fails_without_fallback(tmp_path: Path) -> None:
     config, paths = make_config(tmp_path, speculative_mode="draft_model", draft_alias="draft")
     FakeLlama.instances.clear()
@@ -137,6 +159,17 @@ def test_prompt_lookup_resolves_from_llama_speculative_submodule() -> None:
     with patch("cals.runtime.importlib.import_module", return_value=speculative) as import_module:
         assert _prompt_lookup_class(package) is FakePromptLookup
     import_module.assert_called_once_with("llama_cpp.llama_speculative")
+
+
+def test_mtmd_handler_requires_chat_handler_and_native_module() -> None:
+    package = SimpleNamespace(__name__="llama_cpp")
+    chat_format = SimpleNamespace(MTMDChatHandler=object)
+    with patch("cals.runtime.importlib.import_module", side_effect=[chat_format, SimpleNamespace()]) as import_module:
+        assert _mtmd_chat_handler_class(package) is object
+    assert [call.args[0] for call in import_module.call_args_list] == [
+        "llama_cpp.llama_chat_format",
+        "llama_cpp.mtmd_cpp",
+    ]
 
 
 def test_cancellation_logits_processor_forces_eos() -> None:

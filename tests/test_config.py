@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from cals.config import load_config, resolve_model_path, resolve_model_paths
+from cals.config import load_config, projector_path_key, resolve_model_path, resolve_model_paths
 from cals.errors import CalsConfigError
 
 
@@ -103,6 +103,46 @@ def test_alias_whitelist_and_exact_resolution(tmp_path: Path) -> None:
     target.unlink()
     with pytest.raises(FileNotFoundError, match="exact path"):
         resolve_model_path(config, "target", [root])
+
+
+def test_multimodal_projector_uses_strict_exact_resolution(tmp_path: Path) -> None:
+    config_path = tmp_path / "cals.yaml"
+    write_config(
+        config_path,
+        extra="""    multimodal:
+      projector: mmproj.gguf
+      use_gpu: true""",
+    )
+    config = load_config(config_path)
+    root = tmp_path / "models"
+    root.mkdir()
+    target = root / "target.gguf"
+    projector = root / "mmproj.gguf"
+    target.write_bytes(b"GGUF")
+    projector.write_bytes(b"GGUF")
+
+    assert config.models["target"].multimodal.use_gpu is True
+    assert resolve_model_paths(config, [root]) == {
+        "target": target.resolve(),
+        projector_path_key("target"): projector.resolve(),
+    }
+
+    projector.unlink()
+    with pytest.raises(FileNotFoundError, match="projector.*exact path"):
+        resolve_model_paths(config, [root])
+
+
+@pytest.mark.parametrize("projector", ["../mmproj.gguf", "C:\\models\\mmproj.gguf", "/models/mmproj.gguf", "mmproj.bin"])
+def test_rejects_unsafe_projector_paths(tmp_path: Path, projector: str) -> None:
+    path = tmp_path / "cals.yaml"
+    write_config(
+        path,
+        extra=f"""    multimodal:
+      projector: {projector}""",
+    )
+
+    with pytest.raises(CalsConfigError):
+        load_config(path)
 
 
 @pytest.mark.parametrize(

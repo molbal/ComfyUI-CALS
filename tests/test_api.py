@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Iterator
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -12,6 +14,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from cals.api.protocol import parse_chat_request, parse_completion_request
 from cals.api.routes import create_openai_app
 from cals.api.service import OpenAIService
+from cals.lifecycle import QueueTicket
 from helpers import make_config
 
 
@@ -77,10 +80,23 @@ class FakeRuntime:
     def __init__(self) -> None:
         self.alias = "target"
         self.target = FakeTarget()
+        self.performance_reset = False
 
     @staticmethod
     def cancellation_logits_processor(cancel_event: Any) -> str:
         return "cancel-processor"
+
+    def reset_performance(self) -> None:
+        self.performance_reset = True
+
+    @staticmethod
+    def performance() -> Any:
+        return SimpleNamespace(
+            prompt_tokens=2,
+            prompt_tokens_per_second=100.0,
+            generated_tokens=1,
+            generation_tokens_per_second=50.0,
+        )
 
 
 class FakeManager:
@@ -94,9 +110,20 @@ class FakeManager:
         return None if self.unloaded else self.runtime.alias
 
     @contextlib.contextmanager
-    def inference(self, alias: str, cancel_event: Any | None = None):
+    def inference(self, alias: str, cancel_event: Any | None = None, queue_ticket: Any | None = None):
         self.aliases.append(alias)
+        if queue_ticket is not None:
+            queue_ticket.wait()
         yield self.runtime, cancel_event or object()
+
+    @staticmethod
+    def reserve_generation() -> None:
+        return None
+
+    @staticmethod
+    def cancel_reservation(ticket: Any | None) -> None:
+        if ticket is not None:
+            ticket.cancel()
 
     def cancel(self) -> None:
         pass
@@ -106,7 +133,7 @@ class FakeManager:
         self.unloaded = True
         return changed
 
-    def preempt_for_workflow(self) -> bool:
+    def close(self) -> bool:
         return self.unload()
 
 
@@ -145,6 +172,78 @@ def test_request_sampling_overrides_yaml_defaults(tmp_path: Path) -> None:
     assert "stopping_criteria" not in kwargs
 
 
+def test_chat_tools_and_named_choice_are_forwarded(tmp_path: Path) -> None:
+    service, manager = make_service(tmp_path)
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get the weather for a city.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
+            },
+        }
+    ]
+    tool_choice = {"type": "function", "function": {"name": "get_weather"}}
+    request = parse_chat_request(
+        {
+            "messages": [{"role": "user", "content": "What is the weather in Berlin?"}],
+            "tools": tools,
+            "tool_choice": tool_choice,
+        }
+    )
+
+    service.run_chat_completion(request)
+
+    kwargs = manager.runtime.target.calls[-1][1]
+    assert kwargs["tools"] == tools
+    assert kwargs["tool_choice"] == tool_choice
+
+    stream_request = parse_chat_request(
+        {
+            "messages": [{"role": "user", "content": "What is the weather in Berlin?"}],
+            "tools": tools,
+            "tool_choice": tool_choice,
+            "stream": True,
+        }
+    )
+
+    async def collect_stream() -> list[dict[str, Any]]:
+        return [chunk async for chunk in service.stream_chat_completion(stream_request)]
+
+    assert asyncio.run(collect_stream())
+    stream_kwargs = manager.runtime.target.calls[-1][1]
+    assert stream_kwargs["stream"] is True
+    assert stream_kwargs["tools"] == tools
+    assert stream_kwargs["tool_choice"] == tool_choice
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"tools": {}},
+        {"tools": [{"type": "custom", "function": {}}]},
+        {"tools": [{"type": "function", "function": {"name": "", "parameters": {}}}]},
+        {"tools": [{"type": "function", "function": {"name": "lookup"}}]},
+        {"tool_choice": "sometimes"},
+        {"tool_choice": "auto"},
+        {"tool_choice": {"type": "function", "function": {"name": "missing"}}},
+    ],
+)
+def test_rejects_invalid_tool_configuration(payload: dict[str, Any]) -> None:
+    with pytest.raises(ValueError):
+        parse_chat_request(
+            {
+                "messages": [{"role": "user", "content": "hello"}],
+                **payload,
+            }
+        )
+
+
 def test_null_sampling_fields_use_yaml_defaults(tmp_path: Path) -> None:
     service, manager = make_service(tmp_path)
     request = parse_completion_request(
@@ -162,6 +261,20 @@ def test_null_sampling_fields_use_yaml_defaults(tmp_path: Path) -> None:
     assert kwargs["temperature"] == 0.7
     assert kwargs["max_tokens"] == 32
     assert kwargs["stop"] == []
+
+
+def test_generation_logs_native_prompt_and_decode_speed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    service, _ = make_service(tmp_path)
+    service.run_text_completion(parse_completion_request({"prompt": "hello"}))
+
+    stderr = capsys.readouterr().err
+    assert "CALS target prompt processing" in stderr
+    assert "CALS target text generation" in stderr
+    assert "100.00 tok/s" in stderr
+    assert "50.00 tok/s" in stderr
 
 
 @pytest.mark.parametrize(
@@ -202,6 +315,66 @@ def test_streaming_delegates_chunks_and_alias(tmp_path: Path) -> None:
         chunks = [chunk async for chunk in service.stream_text_completion(request)]
         assert chunks[0]["model"] == "target"
         assert chunks[0]["choices"][0]["text"] == "hello"
+
+    asyncio.run(run())
+
+
+def test_http_text_stream_is_incremental(tmp_path: Path) -> None:
+    async def run() -> None:
+        service, manager = make_service(tmp_path)
+
+        def delayed_completion(**kwargs: Any) -> Iterator[dict[str, Any]]:
+            def chunks() -> Iterator[dict[str, Any]]:
+                yield {
+                    "id": "cmpl-test",
+                    "object": "text_completion",
+                    "created": 1,
+                    "model": "physical",
+                    "choices": [{"index": 0, "text": "first", "finish_reason": None, "logprobs": None}],
+                }
+                time.sleep(0.3)
+                yield {
+                    "id": "cmpl-test",
+                    "object": "text_completion",
+                    "created": 1,
+                    "model": "physical",
+                    "choices": [{"index": 0, "text": "second", "finish_reason": "stop", "logprobs": None}],
+                }
+
+            return chunks()
+
+        manager.runtime.target.create_completion = delayed_completion
+        client = TestClient(TestServer(create_openai_app(service)))
+        await client.start_server()
+        try:
+            response = await client.post(
+                "/cals/v1/completions",
+                json={"prompt": "hello", "stream": True},
+            )
+            first_event = await asyncio.wait_for(response.content.readuntil(b"\n\n"), timeout=0.15)
+            assert b'"text": "first"' in first_event
+            remaining = await response.text()
+            assert '"text": "second"' in remaining
+            assert "data: [DONE]" in remaining
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_stream_disconnect_cancels_queued_reservation(tmp_path: Path) -> None:
+    async def run() -> None:
+        service, _ = make_service(tmp_path)
+        request = parse_completion_request({"prompt": "hello", "stream": True})
+        ticket = QueueTicket("queued")
+        stream = service.stream_text_completion(request, ticket)
+        read_task = asyncio.create_task(anext(stream))
+        await asyncio.sleep(0.05)
+        read_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await read_task
+        await stream.aclose()
+        assert ticket.cancelled.is_set()
 
     asyncio.run(run())
 

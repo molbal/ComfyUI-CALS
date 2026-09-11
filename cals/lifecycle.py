@@ -1,20 +1,115 @@
 from __future__ import annotations
 
 import contextlib
+import heapq
 import threading
-import time
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 import torch
 
-from .config import CalsConfig
+from .config import CalsConfig, projector_path_key
 from .errors import CalsUnavailableError
 from .runtime import LlamaRuntime, create_runtime
 
 
 RuntimeFactory = Callable[[CalsConfig, str, Mapping[str, Path]], LlamaRuntime]
+
+
+@dataclass
+class QueueTicket:
+    prompt_id: str
+    started: threading.Event = field(default_factory=threading.Event)
+    finished: threading.Event = field(default_factory=threading.Event)
+    cancelled: threading.Event = field(default_factory=threading.Event)
+
+    def wait(self) -> None:
+        self.started.wait()
+        if self.cancelled.is_set():
+            raise CalsUnavailableError("CALS generation was cancelled while waiting in the ComfyUI queue.")
+
+    def finish(self) -> None:
+        self.finished.set()
+
+    def cancel(self) -> None:
+        self.cancelled.set()
+        self.started.set()
+        self.finished.set()
+
+
+class PromptQueueCoordinator:
+    _MARKER = {"cals_queue_ticket": True}
+
+    def __init__(self, prompt_server: Any) -> None:
+        self.prompt_server = prompt_server
+        self.prompt_queue = prompt_server.prompt_queue
+        self._tickets: dict[str, QueueTicket] = {}
+        self._tickets_lock = threading.RLock()
+        self._original_get = self.prompt_queue.get
+        self._queue_get = self._get
+        self.before_workflow: Callable[[], Any] | None = None
+        self.prompt_queue.get = self._queue_get
+
+    def reserve(self) -> QueueTicket:
+        prompt_id = f"cals-{uuid.uuid4()}"
+        ticket = QueueTicket(prompt_id)
+        with self.prompt_queue.mutex:
+            number = self.prompt_server.number
+            self.prompt_server.number += 1
+            with self._tickets_lock:
+                self._tickets[prompt_id] = ticket
+            self.prompt_queue.put((number, prompt_id, self._MARKER, {}, [], {}))
+        return ticket
+
+    def _get(self, timeout: float | None = None) -> Any:
+        while True:
+            queue_item = self._original_get(timeout=timeout)
+            if queue_item is None:
+                return None
+            item, item_id = queue_item
+            with self._tickets_lock:
+                ticket = self._tickets.get(item[1])
+            if ticket is None or item[2] != self._MARKER:
+                if self.before_workflow is not None:
+                    self.before_workflow()
+                return queue_item
+
+            ticket.started.set()
+            ticket.finished.wait()
+            with self.prompt_queue.mutex:
+                self.prompt_queue.currently_running.pop(item_id, None)
+                flags_pending = bool(self.prompt_queue.flags)
+                self.prompt_queue.server.queue_updated()
+            with self._tickets_lock:
+                self._tickets.pop(ticket.prompt_id, None)
+            if flags_pending:
+                return None
+
+    def workflow_next(self) -> bool:
+        with self.prompt_queue.mutex:
+            if not self.prompt_queue.queue:
+                return False
+            with self._tickets_lock:
+                cals_ids = set(self._tickets)
+            return self.prompt_queue.queue[0][1] not in cals_ids
+
+    def close(self) -> None:
+        with self.prompt_queue.mutex:
+            with self._tickets_lock:
+                tickets = list(self._tickets.values())
+                ticket_ids = set(self._tickets)
+                self._tickets.clear()
+            for ticket in tickets:
+                ticket.cancel()
+            self.prompt_queue.queue = [
+                item for item in self.prompt_queue.queue if item[1] not in ticket_ids
+            ]
+            heapq.heapify(self.prompt_queue.queue)
+            if self.prompt_queue.get == self._queue_get:
+                self.prompt_queue.get = self._original_get
+            self.prompt_queue.server.queue_updated()
 
 
 class CalsModelPatcher:
@@ -81,7 +176,7 @@ class RuntimeManager:
         paths: Mapping[str, Path],
         runtime_factory: RuntimeFactory = create_runtime,
         model_management: Any | None = None,
-        busy_check: Callable[[], bool] | None = None,
+        queue_coordinator: PromptQueueCoordinator | None = None,
     ) -> None:
         self.config = config
         self.paths = dict(paths)
@@ -91,16 +186,16 @@ class RuntimeManager:
 
             model_management = comfy.model_management
         self.model_management = model_management
-        self.busy_check = busy_check
+        self.queue_coordinator = queue_coordinator
         self._inference_lock = threading.RLock()
         self._state_lock = threading.RLock()
         self._active_cancel: threading.Event | None = None
         self._cancel_epoch = 0
         self._switching_patcher: CalsModelPatcher | None = None
-        self._workflow_reserved_until = 0.0
-        self._workflow_seen_busy = False
         self._patcher: CalsModelPatcher | None = None
         self._runtime: LlamaRuntime | None = None
+        if self.queue_coordinator is not None:
+            self.queue_coordinator.before_workflow = self.unload
 
     @property
     def active_alias(self) -> str | None:
@@ -110,6 +205,8 @@ class RuntimeManager:
     def runtime_size(self, alias: str) -> int:
         model = self.config.models[alias]
         total = self.paths[alias].stat().st_size
+        if model.multimodal.projector is not None:
+            total += self.paths[projector_path_key(alias)].stat().st_size
         if model.speculative.model is not None:
             total += self.paths[model.speculative.model].stat().st_size
         return total
@@ -135,8 +232,6 @@ class RuntimeManager:
         return runtime.model_size
 
     def _ensure_runtime(self, alias: str) -> LlamaRuntime:
-        if self._workflow_is_busy():
-            raise CalsUnavailableError("CALS cannot load a model while a ComfyUI workflow is queued or running.")
         with self._state_lock:
             if self._runtime is not None and self._runtime.alias == alias:
                 return self._runtime
@@ -144,6 +239,7 @@ class RuntimeManager:
         if old_patcher is not None:
             self._unregister(old_patcher, switching=True)
 
+        self.model_management.unload_all_models()
         patcher = CalsModelPatcher(self, alias, self.model_management)
         with self._state_lock:
             self._patcher = patcher
@@ -162,22 +258,44 @@ class RuntimeManager:
         self,
         alias: str,
         cancel_event: threading.Event | None = None,
+        queue_ticket: QueueTicket | None = None,
     ) -> Iterator[tuple[LlamaRuntime, threading.Event]]:
-        with self._inference_lock:
-            with self._state_lock:
-                cancel_epoch = self._cancel_epoch
-            runtime = self._ensure_runtime(alias)
-            request_cancel = cancel_event or threading.Event()
-            with self._state_lock:
-                self._active_cancel = request_cancel
-                if self._cancel_epoch != cancel_epoch:
-                    request_cancel.set()
-            try:
-                yield runtime, request_cancel
-            finally:
+        ticket = queue_ticket
+        if ticket is None and self.queue_coordinator is not None:
+            ticket = self.queue_coordinator.reserve()
+        if ticket is not None:
+            ticket.wait()
+        try:
+            with self._inference_lock:
                 with self._state_lock:
-                    if self._active_cancel is request_cancel:
-                        self._active_cancel = None
+                    cancel_epoch = self._cancel_epoch
+                runtime = self._ensure_runtime(alias)
+                request_cancel = cancel_event or threading.Event()
+                with self._state_lock:
+                    self._active_cancel = request_cancel
+                    if self._cancel_epoch != cancel_epoch:
+                        request_cancel.set()
+                try:
+                    yield runtime, request_cancel
+                finally:
+                    with self._state_lock:
+                        if self._active_cancel is request_cancel:
+                            self._active_cancel = None
+        finally:
+            if ticket is not None:
+                if self.queue_coordinator is not None and self.queue_coordinator.workflow_next():
+                    self.unload()
+                ticket.finish()
+
+    def reserve_generation(self) -> QueueTicket | None:
+        if self.queue_coordinator is None:
+            return None
+        return self.queue_coordinator.reserve()
+
+    @staticmethod
+    def cancel_reservation(ticket: QueueTicket | None) -> None:
+        if ticket is not None:
+            ticket.cancel()
 
     def cancel(self) -> None:
         with self._state_lock:
@@ -185,27 +303,6 @@ class RuntimeManager:
             cancel_event = self._active_cancel
         if cancel_event is not None:
             cancel_event.set()
-
-    def _workflow_is_busy(self) -> bool:
-        externally_busy = self.busy_check is not None and self.busy_check()
-        with self._state_lock:
-            if externally_busy:
-                self._workflow_seen_busy = True
-                return True
-            if self._workflow_seen_busy:
-                self._workflow_seen_busy = False
-                self._workflow_reserved_until = 0.0
-                return False
-            if time.monotonic() < self._workflow_reserved_until:
-                return True
-            self._workflow_reserved_until = 0.0
-            return False
-
-    def preempt_for_workflow(self) -> bool:
-        with self._state_lock:
-            self._workflow_reserved_until = time.monotonic() + 1.0
-            self._workflow_seen_busy = False
-        return self.unload()
 
     def detach(self, patcher: CalsModelPatcher) -> None:
         with self._state_lock:
@@ -255,3 +352,9 @@ class RuntimeManager:
                 if runtime is not None:
                     runtime.close()
             return had_runtime
+
+    def close(self) -> bool:
+        unloaded = self.unload()
+        if self.queue_coordinator is not None:
+            self.queue_coordinator.close()
+        return unloaded

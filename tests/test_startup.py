@@ -13,7 +13,7 @@ from helpers import make_config
 from test_api import FakeManager
 
 
-def test_prompt_server_registration_and_workflow_preemption(tmp_path: Path) -> None:
+def test_prompt_server_registration_uses_queue_coordinator(tmp_path: Path) -> None:
     config, paths = make_config(tmp_path)
     manager = FakeManager()
     service = OpenAIService(config, paths, manager)
@@ -37,8 +37,6 @@ def test_prompt_server_registration_and_workflow_preemption(tmp_path: Path) -> N
         api_server._REGISTERED = False
         assert api_server.init_openai_endpoints(service=service) is True
 
-    assert len(instance.handlers) == 1
-    prompt = {"prompt": {"1": {"class_type": "KSampler"}}}
-    assert instance.handlers[0](prompt) is prompt
-    assert manager.unloaded
+    assert instance.handlers == []
+    assert not manager.unloaded
     assert instance.app.on_shutdown

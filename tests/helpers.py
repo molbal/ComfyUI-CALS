@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from cals.config import CalsConfig, ModelConfig, RuntimeConfig, SamplingConfig, ServerConfig, SpeculativeConfig
+from cals.config import CalsConfig, ModelConfig, MultimodalConfig, RuntimeConfig, SamplingConfig, ServerConfig, SpeculativeConfig, projector_path_key
 
 
 def make_config(
@@ -11,6 +11,7 @@ def make_config(
     speculative_mode: str = "off",
     draft_alias: str | None = None,
     n_gpu_layers: int = 0,
+    projector: bool = False,
 ) -> tuple[CalsConfig, dict[str, Path]]:
     runtime = RuntimeConfig(
         n_ctx=128,
@@ -55,6 +56,10 @@ def make_config(
                 max_ngram_size=2,
                 top_k=1,
             ),
+            multimodal=MultimodalConfig(
+                projector="mmproj.gguf" if projector else None,
+                use_gpu=True,
+            ),
         )
     }
     if draft_alias is not None:
@@ -70,12 +75,17 @@ def make_config(
                 max_ngram_size=2,
                 top_k=1,
             ),
+            multimodal=MultimodalConfig(projector=None, use_gpu=True),
         )
     paths: dict[str, Path] = {}
     for alias, model in models.items():
         path = tmp_path / model.file
         path.write_bytes(alias.encode("ascii"))
         paths[alias] = path
+    if projector:
+        projector_path = tmp_path / "mmproj.gguf"
+        projector_path.write_bytes(b"projector")
+        paths[projector_path_key("target")] = projector_path
     config = CalsConfig(
         version=1,
         server=ServerConfig(prefix="/cals", default_model="target"),

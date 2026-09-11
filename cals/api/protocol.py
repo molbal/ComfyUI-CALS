@@ -25,6 +25,8 @@ class ChatCompletionRequest:
     model: str | None
     stream: bool
     sampling: dict[str, Any]
+    tools: list[dict[str, Any]] | None
+    tool_choice: str | dict[str, Any] | None
 
 
 @dataclass(frozen=True)
@@ -103,6 +105,56 @@ def _sampling(payload: dict[str, Any]) -> dict[str, Any]:
     return sampling
 
 
+def _tools(payload: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, str | dict[str, Any] | None]:
+    tools = payload.get("tools")
+    if tools is not None:
+        if not isinstance(tools, list):
+            raise ValueError("Field 'tools' must be a list.")
+        normalized_tools = []
+        for index, tool in enumerate(tools):
+            if not isinstance(tool, dict) or tool.get("type") != "function":
+                raise ValueError(f"Field 'tools[{index}]' must be a function tool.")
+            function = tool.get("function")
+            if not isinstance(function, dict):
+                raise ValueError(f"Field 'tools[{index}].function' must be an object.")
+            name = function.get("name")
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"Field 'tools[{index}].function.name' must be a non-empty string.")
+            description = function.get("description")
+            if description is not None and not isinstance(description, str):
+                raise ValueError(f"Field 'tools[{index}].function.description' must be a string.")
+            parameters = function.get("parameters")
+            if not isinstance(parameters, dict):
+                raise ValueError(f"Field 'tools[{index}].function.parameters' must be a JSON schema object.")
+            normalized_tools.append(dict(tool))
+        tools = normalized_tools
+
+    tool_choice = payload.get("tool_choice")
+    if tool_choice is not None:
+        if isinstance(tool_choice, str):
+            if tool_choice not in {"none", "auto", "required"}:
+                raise ValueError("Field 'tool_choice' must be 'none', 'auto', 'required', or a named function.")
+            if tool_choice != "none" and not tools:
+                raise ValueError(f"Field 'tool_choice' cannot be {tool_choice!r} without at least one tool.")
+        elif isinstance(tool_choice, dict):
+            function = tool_choice.get("function")
+            if (
+                tool_choice.get("type") != "function"
+                or not isinstance(function, dict)
+                or not isinstance(function.get("name"), str)
+                or not function["name"]
+            ):
+                raise ValueError("Named field 'tool_choice' must identify a non-empty function name.")
+            if tools is None or not any(
+                tool["function"]["name"] == function["name"] for tool in tools
+            ):
+                raise ValueError(f"Tool choice {function['name']!r} is not present in 'tools'.")
+            tool_choice = dict(tool_choice)
+        else:
+            raise ValueError("Field 'tool_choice' must be a string or object.")
+    return tools, tool_choice
+
+
 def parse_chat_request(payload: dict[str, Any]) -> ChatCompletionRequest:
     if not isinstance(payload, dict):
         raise ValueError("Request body must be a JSON object.")
@@ -117,11 +169,14 @@ def parse_chat_request(payload: dict[str, Any]) -> ChatCompletionRequest:
         if not isinstance(role, str) or not role:
             raise ValueError("Each message must have a non-empty string 'role'.")
         normalized.append(dict(message))
+    tools, tool_choice = _tools(payload)
     return ChatCompletionRequest(
         messages=normalized,
         model=_model(payload),
         stream=bool(payload.get("stream", False)),
         sampling=_sampling(payload),
+        tools=tools,
+        tool_choice=tool_choice,
     )
 
 

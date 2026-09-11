@@ -9,7 +9,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from .config import CalsConfig, ModelConfig
+from .config import CalsConfig, ModelConfig, projector_path_key
 from .draft import create_secondary_draft_model
 from .errors import CalsDependencyError, CalsRuntimeError
 
@@ -62,6 +62,8 @@ def validate_llama_cpp_install(config: CalsConfig, llama_cpp: Any | None = None)
             )
     if any(model.speculative.mode == "prompt_lookup" for model in config.models.values()):
         _prompt_lookup_class(module)
+    if any(model.multimodal.projector is not None for model in config.models.values()):
+        _mtmd_chat_handler_class(module)
     return module
 
 
@@ -76,6 +78,18 @@ def _prompt_lookup_class(llama_cpp: Any) -> Any:
     except (ImportError, AttributeError) as error:
         raise CalsDependencyError(
             "llama-cpp-python is missing LlamaPromptLookupDecoding in llama_cpp.llama_speculative."
+        ) from error
+
+
+def _mtmd_chat_handler_class(llama_cpp: Any) -> Any:
+    module_name = getattr(llama_cpp, "__name__", "llama_cpp")
+    try:
+        chat_format = importlib.import_module(f"{module_name}.llama_chat_format")
+        importlib.import_module(f"{module_name}.mtmd_cpp")
+        return chat_format.MTMDChatHandler
+    except (ImportError, AttributeError) as error:
+        raise CalsDependencyError(
+            "llama-cpp-python is missing MTMDChatHandler multimodal projector support."
         ) from error
 
 
@@ -143,6 +157,22 @@ def _validate_draft_compatibility(target: Any, draft: Any) -> None:
 
 
 @dataclass
+class LlamaPerformance:
+    prompt_tokens: int
+    prompt_seconds: float
+    generated_tokens: int
+    generation_seconds: float
+
+    @property
+    def prompt_tokens_per_second(self) -> float:
+        return self.prompt_tokens / self.prompt_seconds if self.prompt_seconds > 0 else 0.0
+
+    @property
+    def generation_tokens_per_second(self) -> float:
+        return self.generated_tokens / self.generation_seconds if self.generation_seconds > 0 else 0.0
+
+
+@dataclass
 class LlamaRuntime:
     alias: str
     target: Any
@@ -150,6 +180,18 @@ class LlamaRuntime:
     llama_cpp: Any
     model_size: int
     closed: bool = False
+
+    def reset_performance(self) -> None:
+        self.llama_cpp.llama_cpp.llama_perf_context_reset(self.target._ctx.ctx)
+
+    def performance(self) -> LlamaPerformance:
+        performance = self.llama_cpp.llama_cpp.llama_perf_context(self.target._ctx.ctx)
+        return LlamaPerformance(
+            prompt_tokens=int(performance.n_p_eval),
+            prompt_seconds=float(performance.t_p_eval_ms) / 1000.0,
+            generated_tokens=int(performance.n_eval),
+            generation_seconds=float(performance.t_eval_ms) / 1000.0,
+        )
 
     def cancellation_logits_processor(self, cancel_event: Any) -> Any:
         eos_token = _call_int(self.target, "token_eos")
@@ -197,6 +239,19 @@ def create_runtime(
     draft_provider = None
     try:
         speculative = model.speculative
+        projector_key = projector_path_key(alias)
+        if model.multimodal.projector is not None:
+            try:
+                projector_path = paths[projector_key]
+            except KeyError as error:
+                raise CalsRuntimeError(f"Multimodal projector for {alias!r} is not resolved.") from error
+            chat_handler = _mtmd_chat_handler_class(module)(
+                clip_model_path=str(projector_path),
+                verbose=model.runtime.verbose,
+                use_gpu=model.multimodal.use_gpu,
+            )
+        else:
+            chat_handler = None
         if speculative.mode == "prompt_lookup":
             draft_provider = _prompt_lookup_class(module)(
                 max_ngram_size=speculative.max_ngram_size,
@@ -219,6 +274,8 @@ def create_runtime(
             )
 
         target_kwargs = _runtime_kwargs(module, model)
+        if chat_handler is not None:
+            target_kwargs["chat_handler"] = chat_handler
         if draft_provider is not None:
             target_kwargs["draft_model"] = draft_provider
             target_kwargs["logits_all"] = True
@@ -229,6 +286,8 @@ def create_runtime(
         total_size = model_path.stat().st_size
         if speculative.mode == "draft_model" and speculative.model is not None:
             total_size += paths[speculative.model].stat().st_size
+        if model.multimodal.projector is not None:
+            total_size += paths[projector_key].stat().st_size
         return LlamaRuntime(
             alias=alias,
             target=target,

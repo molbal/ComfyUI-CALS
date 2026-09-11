@@ -8,7 +8,7 @@ from typing import Any
 from aiohttp import web
 
 from ..config import CalsConfig, load_config, resolve_model_paths
-from ..lifecycle import RuntimeManager
+from ..lifecycle import PromptQueueCoordinator, RuntimeManager
 from ..runtime import validate_llama_cpp_install
 from .routes import register_openai_routes
 from .service import OpenAIService
@@ -30,7 +30,7 @@ def _build_service(prompt_server: Any) -> tuple[OpenAIService, str]:
         manager = RuntimeManager(
             config,
             paths,
-            busy_check=lambda: prompt_server.prompt_queue.get_tasks_remaining() > 0,
+            queue_coordinator=PromptQueueCoordinator(prompt_server),
         )
         return OpenAIService(config, paths, manager), config.server.prefix
     except Exception as error:
@@ -43,25 +43,15 @@ def get_service() -> OpenAIService | None:
     return _SERVICE
 
 
-def _preempt_prompt(json_data: dict[str, Any]) -> dict[str, Any]:
-    if _SERVICE is not None:
-        try:
-            _SERVICE.preempt_for_workflow()
-        except Exception:
-            logger.exception("CALS failed to unload before workflow submission.")
-            raise
-    return json_data
-
-
 async def _shutdown(app: web.Application) -> None:
     if _SERVICE is not None:
-        await asyncio.to_thread(_SERVICE.unload)
+        await asyncio.to_thread(_SERVICE.close)
 
 
 def _atexit_shutdown() -> None:
     if _SERVICE is not None:
         try:
-            _SERVICE.unload()
+            _SERVICE.close()
         except Exception:
             logger.exception("Failed to unload CALS during interpreter shutdown.")
 
@@ -91,7 +81,6 @@ def init_openai_endpoints(
     _SERVICE = service
 
     register_openai_routes(prompt_server.routes, service, prefix)
-    prompt_server.add_on_prompt_handler(_preempt_prompt)
     prompt_server.app.on_shutdown.append(_shutdown)
     atexit.register(_atexit_shutdown)
     _REGISTERED = True

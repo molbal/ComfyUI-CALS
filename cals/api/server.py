@@ -9,7 +9,7 @@ from aiohttp import web
 
 from ..config import CalsConfig, load_config, resolve_model_paths
 from ..lifecycle import PromptQueueCoordinator, RuntimeManager
-from ..runtime import validate_llama_cpp_install
+from ..runtime import validate_llama_server_install
 from .routes import register_openai_routes
 from .service import OpenAIService
 
@@ -26,7 +26,7 @@ def _build_service(prompt_server: Any) -> tuple[OpenAIService, str]:
     try:
         config = load_config()
         paths = resolve_model_paths(config)
-        validate_llama_cpp_install(config)
+        validate_llama_server_install(config)
         manager = RuntimeManager(
             config,
             paths,

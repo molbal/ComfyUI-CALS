@@ -1,192 +1,180 @@
 from __future__ import annotations
 
-import threading
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-import numpy as np
 import pytest
 
-from cals.draft import create_secondary_draft_model
 from cals.errors import CalsDependencyError, CalsRuntimeError
-from cals.runtime import LlamaRuntime, _install_hint, _mtmd_chat_handler_class, _prompt_lookup_class, create_runtime, validate_llama_cpp_install
+from cals.runtime import LlamaRuntime, build_server_command, create_runtime, validate_llama_server_install
 from helpers import make_config
 
 
-class FakeDraftBase:
-    pass
+class FakeProcess:
+    def __init__(self, returncode: int | None = None) -> None:
+        self.returncode = returncode
+        self.stdout = None
+        self.terminated = False
+        self.killed = False
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self.returncode = 0
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
 
 
-class FakePromptLookup(FakeDraftBase):
-    def __init__(self, max_ngram_size: int, num_pred_tokens: int) -> None:
-        self.max_ngram_size = max_ngram_size
-        self.num_pred_tokens = num_pred_tokens
+def _command_options(command: list[str]) -> dict[str, str | None]:
+    options: dict[str, str | None] = {}
+    index = 0
+    while index < len(command):
+        item = command[index]
+        if item.startswith("--"):
+            value = command[index + 1] if index + 1 < len(command) and not command[index + 1].startswith("--") else None
+            options[item] = value
+        index += 1
+    return options
 
 
-class FakeLlama:
-    vocab_by_name = {"target.gguf": 100, "draft.gguf": 100}
-    ctx_by_name = {"target.gguf": 128, "draft.gguf": 128}
-    instances: list["FakeLlama"] = []
+def test_build_server_command_for_non_speculative_model(tmp_path: Path) -> None:
+    config, paths = make_config(tmp_path)
 
-    def __init__(self, model_path: str, **kwargs: Any) -> None:
-        self.path = Path(model_path)
-        self.kwargs = kwargs
-        self.closed = False
-        self.generate_calls: list[list[int]] = []
-        self.instances.append(self)
+    command = build_server_command(config, "target", paths, "49152", "secret")
+    options = _command_options(command)
 
-    def n_vocab(self) -> int:
-        return self.vocab_by_name[self.path.name]
-
-    def n_ctx(self) -> int:
-        return self.ctx_by_name[self.path.name]
-
-    def token_bos(self) -> int:
-        return 1
-
-    def token_eos(self) -> int:
-        return 2
-
-    def generate(self, tokens: list[int], **kwargs: Any):
-        self.generate_calls.append(tokens)
-        yield from (7, 8, 2)
-
-    def close(self) -> None:
-        self.closed = True
+    assert command[:10] == [
+        str(config.llama_server.executable),
+        "--offline",
+        "--no-webui",
+        "--parallel",
+        "1",
+        "--no-cont-batching",
+        "--cache-prompt",
+        "--jinja",
+        "--api-key",
+        "secret",
+    ]
+    assert options["--model"] == str(paths["target"])
+    assert options["--alias"] == "target"
+    assert options["--host"] == "49152"
+    assert options["--spec-type"] == "none"
+    assert options["--gpu-layers"] == "0"
+    assert options["--load-mode"] == "mmap"
+    assert "--model-draft" not in options
 
 
-class FakeLlamaCpp:
-    Llama = FakeLlama
-    LlamaDraftModel = FakeDraftBase
-    LlamaPromptLookupDecoding = FakePromptLookup
-    LogitsProcessorList = list
-
-    @staticmethod
-    def llama_supports_gpu_offload() -> bool:
-        return True
-
-
-def test_prompt_lookup_runtime(tmp_path: Path) -> None:
-    config, paths = make_config(tmp_path, speculative_mode="prompt_lookup")
-    FakeLlama.instances.clear()
-
-    runtime = create_runtime(config, "target", paths, FakeLlamaCpp)
-
-    provider = runtime.target.kwargs["draft_model"]
-    assert isinstance(provider, FakePromptLookup)
-    assert provider.num_pred_tokens == 4
-    assert runtime.target.kwargs["logits_all"] is True
-    runtime.close()
-    assert runtime.target.closed
-
-
-def test_secondary_draft_runtime_and_compatibility(tmp_path: Path) -> None:
+def test_build_server_command_for_ordinary_draft_model(tmp_path: Path) -> None:
     config, paths = make_config(tmp_path, speculative_mode="draft_model", draft_alias="draft")
-    FakeLlama.instances.clear()
 
-    runtime = create_runtime(config, "target", paths, FakeLlamaCpp)
+    command = build_server_command(config, "target", paths, "49152", "secret")
+    options = _command_options(command)
 
-    assert runtime.draft is FakeLlama.instances[0]
-    provider = runtime.target.kwargs["draft_model"]
-    assert runtime.target.kwargs["logits_all"] is True
-    proposed = provider(np.asarray([1, 5, 6], dtype=np.intc))
-    assert proposed.tolist() == [7, 8]
-    assert runtime.draft.generate_calls == [[1, 5, 6]]
-    runtime.close()
-    assert runtime.target.closed
-    assert runtime.draft.closed
+    assert options["--spec-type"] == "draft-simple"
+    assert options["--model-draft"] == str(paths["draft"])
+    assert options["--spec-draft-n-max"] == "4"
+    assert options["--spec-draft-n-min"] == "1"
+    assert options["--spec-draft-p-min"] == "0.2"
+    assert options["--gpu-layers-draft"] == "all"
 
 
-def test_multimodal_projector_wires_chat_handler_and_size(tmp_path: Path) -> None:
-    config, paths = make_config(tmp_path, projector=True)
-    handlers: list[Any] = []
+def test_build_server_command_for_dflash_multimodal_model(tmp_path: Path) -> None:
+    config, paths = make_config(tmp_path, projector=True, dflash=True)
 
-    class FakeMTMDChatHandler:
-        def __init__(self, **kwargs: Any) -> None:
-            self.kwargs = kwargs
-            handlers.append(self)
+    command = build_server_command(config, "target", paths, "49152", "secret")
+    options = _command_options(command)
 
-    FakeLlama.instances.clear()
-    with patch("cals.runtime._mtmd_chat_handler_class", return_value=FakeMTMDChatHandler):
-        runtime = create_runtime(config, "target", paths, FakeLlamaCpp)
-
-    assert runtime.target.kwargs["chat_handler"] is handlers[0]
-    assert handlers[0].kwargs == {
-        "clip_model_path": str(paths["target:projector"]),
-        "verbose": False,
-        "use_gpu": True,
-    }
-    assert runtime.model_size == sum(path.stat().st_size for path in paths.values())
+    assert options["--mmproj"] == str(paths["target:projector"])
+    assert "--mmproj-offload" in options
+    assert options["--spec-type"] == "draft-dflash"
+    assert options["--model-draft"] == str(paths["target:dflash"])
+    assert options["--spec-draft-n-max"] == "4"
 
 
-def test_incompatible_draft_fails_without_fallback(tmp_path: Path) -> None:
-    config, paths = make_config(tmp_path, speculative_mode="draft_model", draft_alias="draft")
-    FakeLlama.instances.clear()
-    original = dict(FakeLlama.vocab_by_name)
-    FakeLlama.vocab_by_name["draft.gguf"] = 99
-    try:
-        with pytest.raises(CalsRuntimeError, match="vocabulary mismatch"):
-            create_runtime(config, "target", paths, FakeLlamaCpp)
-    finally:
-        FakeLlama.vocab_by_name = original
-    assert all(instance.closed for instance in FakeLlama.instances)
+def test_executable_validation_requires_all_configured_capabilities(tmp_path: Path) -> None:
+    config, _ = make_config(tmp_path, projector=True, dflash=True)
+    executable = config.llama_server.executable
+    executable.write_text("fake", encoding="utf-8")
+    executable.chmod(0o755)
+    capability_text = " ".join(
+        [
+            "--model", "--offline", "--no-webui", "--parallel", "--no-cont-batching",
+            "--cache-prompt", "--jinja", "--api-key", "--host", "--port", "--load-mode", "--mmproj",
+            "--spec-type", "draft-dflash", "--model-draft", "--spec-draft-n-max",
+            "--spec-draft-n-min", "--spec-draft-p-min",
+        ]
+    )
+    results = [
+        SimpleNamespace(returncode=0, stdout="llama-server fake 1", stderr=""),
+        SimpleNamespace(returncode=0, stdout=capability_text, stderr=""),
+    ]
 
+    with patch("cals.runtime.subprocess.run", side_effect=results) as run:
+        assert validate_llama_server_install(config) == "llama-server fake 1"
 
-def test_gpu_configuration_rejects_cpu_only_binding(tmp_path: Path) -> None:
-    config, _ = make_config(tmp_path, n_gpu_layers=-1)
-
-    class CpuOnly(FakeLlamaCpp):
-        @staticmethod
-        def llama_supports_gpu_offload() -> bool:
-            return False
-
-    with pytest.raises(CalsDependencyError, match="no GPU offload support"):
-        validate_llama_cpp_install(config, CpuOnly)
-
-
-def test_install_hint_uses_comfy_python_and_cuda_channel() -> None:
-    hint = _install_hint()
-    assert "python" in hint.lower()
-    assert "llama-cpp-python" in hint
-    assert "whl/cu" in hint
-
-
-def test_prompt_lookup_resolves_from_llama_speculative_submodule() -> None:
-    package = SimpleNamespace(__name__="llama_cpp")
-    speculative = SimpleNamespace(LlamaPromptLookupDecoding=FakePromptLookup)
-    with patch("cals.runtime.importlib.import_module", return_value=speculative) as import_module:
-        assert _prompt_lookup_class(package) is FakePromptLookup
-    import_module.assert_called_once_with("llama_cpp.llama_speculative")
-
-
-def test_mtmd_handler_requires_chat_handler_and_native_module() -> None:
-    package = SimpleNamespace(__name__="llama_cpp")
-    chat_format = SimpleNamespace(MTMDChatHandler=object)
-    with patch("cals.runtime.importlib.import_module", side_effect=[chat_format, SimpleNamespace()]) as import_module:
-        assert _mtmd_chat_handler_class(package) is object
-    assert [call.args[0] for call in import_module.call_args_list] == [
-        "llama_cpp.llama_chat_format",
-        "llama_cpp.mtmd_cpp",
+    assert [call.args[0] for call in run.call_args_list] == [
+        [str(executable), "--version"],
+        [str(executable), "--help"],
     ]
 
 
-def test_cancellation_logits_processor_forces_eos() -> None:
-    target = FakeLlama("target.gguf")
-    runtime = LlamaRuntime(
-        alias="target",
-        target=target,
-        draft=None,
-        llama_cpp=FakeLlamaCpp,
-        model_size=1,
-    )
-    cancel_event = threading.Event()
-    processor = runtime.cancellation_logits_processor(cancel_event)[0]
-    scores = np.asarray([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+def test_executable_validation_reports_missing_dflash_support(tmp_path: Path) -> None:
+    config, _ = make_config(tmp_path, dflash=True)
+    config.llama_server.executable.write_text("fake", encoding="utf-8")
+    config.llama_server.executable.chmod(0o755)
+    results = [
+        SimpleNamespace(returncode=0, stdout="version 123", stderr=""),
+        SimpleNamespace(returncode=0, stdout=" ".join(["--model", "--offline"]), stderr=""),
+    ]
 
-    assert processor([], scores.copy()).tolist() == scores.tolist()
-    cancel_event.set()
-    cancelled = processor([], scores.copy())
-    assert cancelled[2] == 0.0
-    assert np.isneginf(cancelled[[0, 1, 3]]).all()
+    with patch("cals.runtime.subprocess.run", side_effect=results):
+        with pytest.raises(CalsDependencyError, match="lacks required capability"):
+            validate_llama_server_install(config)
+
+
+def test_startup_exit_includes_bounded_server_diagnostics(tmp_path: Path) -> None:
+    config, paths = make_config(tmp_path)
+    runtime = LlamaRuntime(
+        "target",
+        config,
+        paths,
+        1,
+        "49152",
+        "secret",
+        None,
+        FakeProcess(returncode=17),
+        logs=deque(["load failed", "unsupported architecture"], maxlen=2),
+    )
+
+    with pytest.raises(CalsRuntimeError, match=r"exited during startup with code 17: load failed\nunsupported architecture"):
+        runtime.wait_ready()
+
+
+def test_dflash_startup_failure_never_retries_without_dflash(tmp_path: Path) -> None:
+    config, paths = make_config(tmp_path, dflash=True)
+    process = FakeProcess(returncode=1)
+
+    with (
+        patch("cals.runtime.validate_llama_server_install"),
+        patch("cals.runtime.subprocess.Popen", return_value=process) as popen,
+        patch.object(LlamaRuntime, "start_log_drain"),
+        patch.object(LlamaRuntime, "wait_ready", side_effect=CalsRuntimeError("native DFlash failure")),
+    ):
+        with pytest.raises(CalsRuntimeError, match="no non-speculative fallback was attempted"):
+            create_runtime(config, "target", paths)
+
+    command = popen.call_args.args[0]
+    assert _command_options(command)["--spec-type"] == "draft-dflash"
+    assert process.terminated is False

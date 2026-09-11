@@ -1,167 +1,266 @@
 from __future__ import annotations
 
-import importlib
+import http.client
+import json
 import logging
-import sys
-from dataclasses import dataclass
+import os
+import secrets
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
-import numpy as np
-
-from .config import CalsConfig, ModelConfig, projector_path_key
-from .draft import create_secondary_draft_model
+from .config import CalsConfig, ModelConfig, dflash_path_key, projector_path_key
 from .errors import CalsDependencyError, CalsRuntimeError
 
 
 logger = logging.getLogger("cals.runtime")
 
+_BASE_CAPABILITIES = (
+    "--model",
+    "--offline",
+    "--no-webui",
+    "--parallel",
+    "--no-cont-batching",
+    "--cache-prompt",
+    "--jinja",
+    "--api-key",
+    "--host",
+    "--port",
+    "--load-mode",
+)
 
-def _install_hint() -> str:
-    cuda_tag = None
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path: Path, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self.socket_path = str(socket_path)
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
+
+
+def _tail_text(lines: deque[str]) -> str:
+    return "\n".join(lines) or "no server output captured"
+
+
+def _gpu_layers(value: int) -> str:
+    return "all" if value == -1 else str(value)
+
+
+def _path_is_executable(path: Path) -> bool:
+    return path.is_file() and (os.name == "nt" or os.access(path, os.X_OK))
+
+
+def _required_capabilities(config: CalsConfig) -> set[str]:
+    required = set(_BASE_CAPABILITIES)
+    for model in config.models.values():
+        if model.chat_format is not None:
+            required.add("--chat-template")
+        if model.multimodal.projector is not None:
+            required.add("--mmproj")
+        speculative = model.speculative
+        if speculative.mode == "prompt_lookup":
+            required.update(("--spec-type", "--spec-ngram-simple-size-n", "--spec-ngram-simple-size-m"))
+        elif speculative.mode == "draft_model":
+            required.update(("--spec-type", "--model-draft", "--spec-draft-n-max"))
+        elif speculative.mode == "draft_dflash":
+            required.update(
+                (
+                    "--spec-type",
+                    "draft-dflash",
+                    "--model-draft",
+                    "--spec-draft-n-max",
+                    "--spec-draft-n-min",
+                    "--spec-draft-p-min",
+                )
+            )
+    return required
+
+
+def validate_llama_server_install(config: CalsConfig) -> str:
+    executable = config.llama_server.executable
+    if not _path_is_executable(executable):
+        raise CalsDependencyError(f"CALS llama-server executable does not exist or is not executable: {executable}.")
     try:
-        import torch
+        version = subprocess.run(
+            [str(executable), "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        help_result = subprocess.run(
+            [str(executable), "--help"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except OSError as error:
+        raise CalsDependencyError(f"Unable to execute CALS llama-server {executable}: {error}") from error
+    except subprocess.TimeoutExpired as error:
+        raise CalsDependencyError(f"CALS llama-server {executable} timed out during capability validation.") from error
 
-        if torch.version.cuda:
-            cuda_tag = f"cu{torch.version.cuda.replace('.', '')}"
-    except ImportError:
-        pass
-    command = f'"{sys.executable}" -m pip install --upgrade "llama-cpp-python>=0.3.16,<0.4"'
-    if cuda_tag is not None:
-        command += f" --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/{cuda_tag}"
-    return command
-
-
-def import_llama_cpp() -> Any:
-    try:
-        return importlib.import_module("llama_cpp")
-    except ImportError as error:
+    version_text = (version.stdout or version.stderr).strip() or "unknown version"
+    if version.returncode != 0:
         raise CalsDependencyError(
-            "llama-cpp-python is not installed in ComfyUI's Python environment. "
-            f"Install a CUDA-enabled binding, then restart ComfyUI. Suggested command: {_install_hint()}"
-        ) from error
-
-
-def validate_llama_cpp_install(config: CalsConfig, llama_cpp: Any | None = None) -> Any:
-    module = llama_cpp or import_llama_cpp()
-    required = ("Llama", "LlamaDraftModel", "LogitsProcessorList")
-    missing = [name for name in required if not hasattr(module, name)]
+            f"CALS llama-server {executable} failed '--version' capability validation: {version_text}"
+        )
+    output = f"{help_result.stdout}\n{help_result.stderr}"
+    if help_result.returncode != 0:
+        raise CalsDependencyError(
+            f"CALS llama-server {version_text} failed '--help' capability validation: {output.strip()}"
+        )
+    missing = sorted(capability for capability in _required_capabilities(config) if capability not in output)
     if missing:
         raise CalsDependencyError(
-            f"llama-cpp-python is missing required APIs: {', '.join(missing)}. "
-            "Install a supported 0.3.x release."
+            f"CALS llama-server {version_text} lacks required capability "
+            f"{', '.join(repr(capability) for capability in missing)}."
         )
-    if any(model.runtime.n_gpu_layers != 0 for model in config.models.values()):
-        supports_gpu = getattr(module, "llama_supports_gpu_offload", None)
-        if not callable(supports_gpu) or not supports_gpu():
-            raise CalsDependencyError(
-                "cals.yaml requests GPU layers, but llama-cpp-python reports no GPU offload support. "
-                "On Windows, reinstall llama-cpp-python from a CUDA wheel index matching the installed "
-                "CUDA toolkit, or build it with CMAKE_ARGS=-DGGML_CUDA=on. Set n_gpu_layers: 0 only "
-                "when CPU inference is intentional."
-            )
-    if any(model.speculative.mode == "prompt_lookup" for model in config.models.values()):
-        _prompt_lookup_class(module)
-    if any(model.multimodal.projector is not None for model in config.models.values()):
-        _mtmd_chat_handler_class(module)
-    return module
+    return version_text
 
 
-def _prompt_lookup_class(llama_cpp: Any) -> Any:
-    prompt_lookup = getattr(llama_cpp, "LlamaPromptLookupDecoding", None)
-    if prompt_lookup is not None:
-        return prompt_lookup
-    module_name = getattr(llama_cpp, "__name__", "llama_cpp")
-    try:
-        speculative = importlib.import_module(f"{module_name}.llama_speculative")
-        return speculative.LlamaPromptLookupDecoding
-    except (ImportError, AttributeError) as error:
-        raise CalsDependencyError(
-            "llama-cpp-python is missing LlamaPromptLookupDecoding in llama_cpp.llama_speculative."
-        ) from error
-
-
-def _mtmd_chat_handler_class(llama_cpp: Any) -> Any:
-    module_name = getattr(llama_cpp, "__name__", "llama_cpp")
-    try:
-        chat_format = importlib.import_module(f"{module_name}.llama_chat_format")
-        importlib.import_module(f"{module_name}.mtmd_cpp")
-        return chat_format.MTMDChatHandler
-    except (ImportError, AttributeError) as error:
-        raise CalsDependencyError(
-            "llama-cpp-python is missing MTMDChatHandler multimodal projector support."
-        ) from error
-
-
-def _kv_type(llama_cpp: Any, value: str | int | None, name: str) -> int | None:
-    if value is None or isinstance(value, int):
-        return value
-    constant = f"GGML_TYPE_{value.upper()}"
-    try:
-        return int(getattr(llama_cpp, constant))
-    except AttributeError as error:
-        raise CalsRuntimeError(f"Unknown {name} value {value!r}; llama-cpp-python has no {constant}.") from error
-
-
-def _runtime_kwargs(llama_cpp: Any, model: ModelConfig) -> dict[str, Any]:
+def _runtime_args(model: ModelConfig) -> list[str]:
     runtime = model.runtime
-    kwargs = {
-        "n_ctx": runtime.n_ctx,
-        "n_gpu_layers": runtime.n_gpu_layers,
-        "main_gpu": runtime.main_gpu,
-        "n_batch": runtime.n_batch,
-        "n_ubatch": runtime.n_ubatch,
-        "n_threads": runtime.n_threads,
-        "n_threads_batch": runtime.n_threads_batch,
-        "flash_attn": runtime.flash_attn,
-        "offload_kqv": runtime.offload_kqv,
-        "use_mmap": runtime.use_mmap,
-        "use_mlock": runtime.use_mlock,
-        "type_k": _kv_type(llama_cpp, runtime.type_k, "type_k"),
-        "type_v": _kv_type(llama_cpp, runtime.type_v, "type_v"),
-        "verbose": runtime.verbose,
-        "chat_format": model.chat_format,
-        "last_n_tokens_size": model.sampling.repeat_last_n,
-    }
-    return {key: value for key, value in kwargs.items() if value is not None}
+    args = [
+        "--ctx-size",
+        str(runtime.n_ctx),
+        "--gpu-layers",
+        _gpu_layers(runtime.n_gpu_layers),
+        "--main-gpu",
+        str(runtime.main_gpu),
+        "--batch-size",
+        str(runtime.n_batch),
+        "--ubatch-size",
+        str(runtime.n_ubatch),
+        "--flash-attn",
+        "on" if runtime.flash_attn else "off",
+        "--kv-offload" if runtime.offload_kqv else "--no-kv-offload",
+        "--load-mode",
+        "mmap+mlock" if runtime.use_mmap and runtime.use_mlock else (
+            "mmap" if runtime.use_mmap else "mlock" if runtime.use_mlock else "none"
+        ),
+    ]
+    if runtime.n_threads is not None:
+        args.extend(("--threads", str(runtime.n_threads)))
+    if runtime.n_threads_batch is not None:
+        args.extend(("--threads-batch", str(runtime.n_threads_batch)))
+    if runtime.type_k is not None:
+        args.extend(("--cache-type-k", runtime.type_k))
+    if runtime.type_v is not None:
+        args.extend(("--cache-type-v", runtime.type_v))
+    if model.chat_format is not None:
+        args.extend(("--chat-template", model.chat_format))
+    if model.runtime.verbose:
+        args.extend(("--verbosity", "4"))
+    return args
 
 
-def _call_int(model: Any, method_name: str) -> int:
-    method = getattr(model, method_name, None)
-    if not callable(method):
-        raise CalsRuntimeError(f"llama-cpp-python model has no {method_name}() compatibility API.")
-    return int(method())
+def build_server_command(
+    config: CalsConfig,
+    alias: str,
+    paths: Mapping[str, Path],
+    endpoint: str,
+    api_key: str,
+) -> list[str]:
+    try:
+        model = config.models[alias]
+        model_path = paths[alias]
+    except KeyError as error:
+        raise CalsRuntimeError(f"Unknown CALS model alias {alias!r}.") from error
+    args = [
+        str(config.llama_server.executable),
+        "--offline",
+        "--no-webui",
+        "--parallel",
+        "1",
+        "--no-cont-batching",
+        "--cache-prompt",
+        "--jinja",
+        "--api-key",
+        api_key,
+        "--model",
+        str(model_path),
+        "--alias",
+        alias,
+        "--host",
+        endpoint,
+        *_runtime_args(model),
+    ]
+    if os.name != "nt":
+        args.extend(("--port", "0"))
+    if model.multimodal.projector is not None:
+        args.extend(("--mmproj", str(paths[projector_path_key(alias)])))
+        if model.multimodal.use_gpu:
+            args.append("--mmproj-offload")
+        else:
+            args.append("--no-mmproj-offload")
 
-
-def _validate_draft_compatibility(target: Any, draft: Any) -> None:
-    target_vocab = _call_int(target, "n_vocab")
-    draft_vocab = _call_int(draft, "n_vocab")
-    if target_vocab != draft_vocab:
-        raise CalsRuntimeError(
-            f"Draft vocabulary mismatch: target has {target_vocab} tokens, draft has {draft_vocab}."
-        )
-    target_ctx = _call_int(target, "n_ctx")
-    draft_ctx = _call_int(draft, "n_ctx")
-    if draft_ctx < target_ctx:
-        raise CalsRuntimeError(
-            f"Draft context is too small: target uses {target_ctx} tokens, draft uses {draft_ctx}."
-        )
-    for token_method in ("token_bos", "token_eos"):
-        target_token = _call_int(target, token_method)
-        draft_token = _call_int(draft, token_method)
-        if target_token != draft_token:
-            raise CalsRuntimeError(
-                f"Draft tokenizer mismatch: target {token_method} is {target_token}, "
-                f"draft {token_method} is {draft_token}."
+    speculative = model.speculative
+    if speculative.mode == "off":
+        args.extend(("--spec-type", "none"))
+    elif speculative.mode == "prompt_lookup":
+        args.extend(
+            (
+                "--spec-type",
+                "ngram-simple",
+                "--spec-ngram-simple-size-n",
+                str(speculative.max_ngram_size),
+                "--spec-ngram-simple-size-m",
+                str(speculative.num_pred_tokens),
             )
+        )
+    else:
+        if speculative.mode == "draft_dflash":
+            draft_path = paths[dflash_path_key(alias)]
+            spec_type = "draft-dflash"
+        else:
+            if speculative.model is None:
+                raise CalsRuntimeError(f"Draft model for {alias!r} is not configured.")
+            try:
+                draft_path = paths[speculative.model]
+            except KeyError as error:
+                raise CalsRuntimeError(f"Draft model for {alias!r} is not resolved.") from error
+            spec_type = "draft-simple"
+        args.extend(
+            (
+                "--spec-type",
+                spec_type,
+                "--model-draft",
+                str(draft_path),
+                "--spec-draft-n-max",
+                str(speculative.num_pred_tokens),
+                "--spec-draft-n-min",
+                str(speculative.min_pred_tokens),
+                "--spec-draft-p-min",
+                str(speculative.min_probability),
+                "--gpu-layers-draft",
+                _gpu_layers(speculative.n_gpu_layers),
+            )
+        )
+        if speculative.device is not None:
+            args.extend(("--device-draft", speculative.device))
+        if speculative.type_k is not None:
+            args.extend(("--cache-type-k-draft", speculative.type_k))
+        if speculative.type_v is not None:
+            args.extend(("--cache-type-v-draft", speculative.type_v))
+    return args
 
 
 @dataclass
 class LlamaPerformance:
-    prompt_tokens: int
-    prompt_seconds: float
-    generated_tokens: int
-    generation_seconds: float
+    prompt_tokens: int = 0
+    prompt_seconds: float = 0.0
+    generated_tokens: int = 0
+    generation_seconds: float = 0.0
 
     @property
     def prompt_tokens_per_second(self) -> float:
@@ -175,134 +274,245 @@ class LlamaPerformance:
 @dataclass
 class LlamaRuntime:
     alias: str
-    target: Any
-    draft: Any | None
-    llama_cpp: Any
+    config: CalsConfig
+    paths: Mapping[str, Path]
     model_size: int
+    endpoint: str
+    api_key: str
+    socket_path: Path | None
+    process: subprocess.Popen[str]
+    logs: deque[str] = field(default_factory=lambda: deque(maxlen=100))
     closed: bool = False
+    _active_connection: http.client.HTTPConnection | None = field(default=None, init=False, repr=False)
+    _connection_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    _performance: LlamaPerformance = field(default_factory=LlamaPerformance, init=False, repr=False)
+    _log_thread: threading.Thread | None = field(default=None, init=False, repr=False)
 
-    def reset_performance(self) -> None:
-        self.llama_cpp.llama_cpp.llama_perf_context_reset(self.target._ctx.ctx)
+    def start_log_drain(self) -> None:
+        def drain() -> None:
+            if self.process.stdout is None:
+                return
+            for line in self.process.stdout:
+                text = line.rstrip()
+                self.logs.append(text)
+                logger.info("CALS[%s] %s", self.alias, text)
 
-    def performance(self) -> LlamaPerformance:
-        performance = self.llama_cpp.llama_cpp.llama_perf_context(self.target._ctx.ctx)
-        return LlamaPerformance(
-            prompt_tokens=int(performance.n_p_eval),
-            prompt_seconds=float(performance.t_p_eval_ms) / 1000.0,
-            generated_tokens=int(performance.n_eval),
-            generation_seconds=float(performance.t_eval_ms) / 1000.0,
+        self._log_thread = threading.Thread(target=drain, name=f"cals-log-{self.alias}", daemon=True)
+        self._log_thread.start()
+
+    def _connection(self, timeout: float) -> http.client.HTTPConnection:
+        if self.socket_path is not None:
+            return _UnixHTTPConnection(self.socket_path, timeout)
+        return http.client.HTTPConnection("127.0.0.1", int(self.endpoint), timeout=timeout)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: Mapping[str, Any] | None = None,
+        timeout: float = 30,
+    ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+        connection = self._connection(timeout)
+        body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            response = connection.getresponse()
+        except OSError as error:
+            connection.close()
+            raise CalsRuntimeError(f"CALS llama-server request failed for {self.alias!r}: {error}") from error
+        return connection, response
+
+    def wait_ready(self) -> None:
+        deadline = time.monotonic() + self.config.llama_server.startup_timeout
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise CalsRuntimeError(
+                    f"CALS llama-server for {self.alias!r} exited during startup with code "
+                    f"{self.process.returncode}: {_tail_text(self.logs)}"
+                )
+            try:
+                connection, response = self._request("GET", "/health", timeout=1)
+            except CalsRuntimeError:
+                time.sleep(0.25)
+                continue
+            try:
+                healthy = response.status == 200 and json.loads(response.read().decode("utf-8")).get("status") == "ok"
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                healthy = False
+            finally:
+                connection.close()
+            if healthy:
+                connection, response = self._request("GET", "/v1/models", timeout=2)
+                try:
+                    if response.status != 200:
+                        raise CalsRuntimeError(f"llama-server returned HTTP {response.status} for /v1/models.")
+                    data = json.loads(response.read().decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                    raise CalsRuntimeError("llama-server returned invalid JSON for /v1/models.") from error
+                finally:
+                    connection.close()
+                if any(model.get("id") == self.alias for model in data.get("data", [])):
+                    return
+                raise CalsRuntimeError(f"llama-server did not expose configured model alias {self.alias!r}.")
+            time.sleep(0.25)
+        raise CalsRuntimeError(
+            f"CALS llama-server for {self.alias!r} did not become healthy within "
+            f"{self.config.llama_server.startup_timeout} seconds: {_tail_text(self.logs)}"
         )
 
-    def cancellation_logits_processor(self, cancel_event: Any) -> Any:
-        eos_token = _call_int(self.target, "token_eos")
+    def reset_performance(self) -> None:
+        self._performance = LlamaPerformance()
 
-        def force_eos(input_ids: Any, scores: Any) -> Any:
-            if cancel_event.is_set():
-                scores.fill(-np.inf)
-                scores[eos_token] = 0.0
-            return scores
+    def performance(self) -> LlamaPerformance:
+        return self._performance
 
-        return self.llama_cpp.LogitsProcessorList([force_eos])
+    def _set_timings(self, data: Mapping[str, Any]) -> None:
+        timings = data.get("timings")
+        if not isinstance(timings, Mapping):
+            return
+        self._performance = LlamaPerformance(
+            prompt_tokens=int(timings.get("prompt_n", 0)),
+            prompt_seconds=float(timings.get("prompt_ms", 0.0)) / 1000,
+            generated_tokens=int(timings.get("predicted_n", 0)),
+            generation_seconds=float(timings.get("predicted_ms", 0.0)) / 1000,
+        )
+
+    def complete(self, path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        connection, response = self._request("POST", path, payload, timeout=self.config.llama_server.startup_timeout)
+        with self._connection_lock:
+            self._active_connection = connection
+        try:
+            raw = response.read()
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise CalsRuntimeError(f"CALS llama-server returned invalid JSON for {self.alias!r}.") from error
+            if response.status >= 400:
+                message = data.get("error", {}).get("message", data)
+                raise CalsRuntimeError(f"CALS llama-server request failed for {self.alias!r}: {message}")
+            if not isinstance(data, dict):
+                raise CalsRuntimeError("CALS llama-server returned a non-object completion response.")
+            self._set_timings(data)
+            return data
+        finally:
+            with self._connection_lock:
+                if self._active_connection is connection:
+                    self._active_connection = None
+            connection.close()
+
+    def stream(self, path: str, payload: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
+        connection, response = self._request("POST", path, payload, timeout=self.config.llama_server.startup_timeout)
+        with self._connection_lock:
+            self._active_connection = connection
+        try:
+            if response.status >= 400:
+                raw = response.read()
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                    message = data.get("error", {}).get("message", data)
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    message = raw.decode("utf-8", errors="replace")
+                raise CalsRuntimeError(f"CALS llama-server request failed for {self.alias!r}: {message}")
+            while True:
+                line = response.fp.readline() if response.fp is not None else b""
+                if not line:
+                    break
+                if not line.startswith(b"data:"):
+                    continue
+                payload_text = line[5:].strip()
+                if payload_text == b"[DONE]":
+                    break
+                try:
+                    data = json.loads(payload_text.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                    raise CalsRuntimeError(f"CALS llama-server emitted invalid SSE JSON for {self.alias!r}.") from error
+                if not isinstance(data, dict):
+                    raise CalsRuntimeError("CALS llama-server emitted a non-object SSE response.")
+                self._set_timings(data)
+                yield data
+        finally:
+            with self._connection_lock:
+                if self._active_connection is connection:
+                    self._active_connection = None
+            connection.close()
+
+    def cancel(self) -> None:
+        with self._connection_lock:
+            connection = self._active_connection
+        if connection is not None:
+            connection.close()
 
     def close(self) -> None:
         if self.closed:
             return
         self.closed = True
-        failures: list[Exception] = []
-        for name, model in (("target", self.target), ("draft", self.draft)):
-            if model is None:
-                continue
+        self.cancel()
+        if self.process.poll() is None:
+            self.process.terminate()
             try:
-                model.close()
-            except Exception as error:
-                logger.exception("Failed to close CALS %s context for %s: %s", name, self.alias, error)
-                failures.append(error)
-        if failures:
-            raise CalsRuntimeError(f"Failed to close {len(failures)} llama.cpp context(s) for {self.alias}.")
-
-
-def create_runtime(
-    config: CalsConfig,
-    alias: str,
-    paths: Mapping[str, Path],
-    llama_cpp: Any | None = None,
-) -> LlamaRuntime:
-    module = validate_llama_cpp_install(config, llama_cpp)
-    try:
-        model = config.models[alias]
-        model_path = paths[alias]
-    except KeyError as error:
-        raise CalsRuntimeError(f"Unknown CALS model alias {alias!r}.") from error
-
-    target = None
-    draft = None
-    draft_provider = None
-    try:
-        speculative = model.speculative
-        projector_key = projector_path_key(alias)
-        if model.multimodal.projector is not None:
+                self.process.wait(timeout=self.config.llama_server.shutdown_timeout)
+            except subprocess.TimeoutExpired:
+                logger.error(
+                    "CALS could not stop llama-server for %s within %s seconds; terminating the owned process.",
+                    self.alias,
+                    self.config.llama_server.shutdown_timeout,
+                )
+                self.process.kill()
+                self.process.wait()
+        if self._log_thread is not None:
+            self._log_thread.join(timeout=5)
+        if self.socket_path is not None:
             try:
-                projector_path = paths[projector_key]
-            except KeyError as error:
-                raise CalsRuntimeError(f"Multimodal projector for {alias!r} is not resolved.") from error
-            chat_handler = _mtmd_chat_handler_class(module)(
-                clip_model_path=str(projector_path),
-                verbose=model.runtime.verbose,
-                use_gpu=model.multimodal.use_gpu,
-            )
-        else:
-            chat_handler = None
-        if speculative.mode == "prompt_lookup":
-            draft_provider = _prompt_lookup_class(module)(
-                max_ngram_size=speculative.max_ngram_size,
-                num_pred_tokens=speculative.num_pred_tokens,
-            )
-        elif speculative.mode == "draft_model":
-            draft_alias = speculative.model
-            if draft_alias is None or draft_alias not in config.models or draft_alias not in paths:
-                raise CalsRuntimeError(f"Draft model for {alias!r} is not configured and resolved.")
-            draft_config = config.models[draft_alias]
-            draft = module.Llama(
-                model_path=str(paths[draft_alias]),
-                **_runtime_kwargs(module, draft_config),
-            )
-            draft_provider = create_secondary_draft_model(
-                module,
-                draft,
-                num_pred_tokens=speculative.num_pred_tokens,
-                top_k=speculative.top_k,
-            )
+                self.socket_path.unlink(missing_ok=True)
+            except OSError as error:
+                logger.warning("Failed to remove CALS socket %s: %s", self.socket_path, error)
 
-        target_kwargs = _runtime_kwargs(module, model)
-        if chat_handler is not None:
-            target_kwargs["chat_handler"] = chat_handler
-        if draft_provider is not None:
-            target_kwargs["draft_model"] = draft_provider
-            target_kwargs["logits_all"] = True
-        target = module.Llama(model_path=str(model_path), **target_kwargs)
-        if draft is not None:
-            _validate_draft_compatibility(target, draft)
 
-        total_size = model_path.stat().st_size
-        if speculative.mode == "draft_model" and speculative.model is not None:
-            total_size += paths[speculative.model].stat().st_size
-        if model.multimodal.projector is not None:
-            total_size += paths[projector_key].stat().st_size
-        return LlamaRuntime(
-            alias=alias,
-            target=target,
-            draft=draft,
-            llama_cpp=module,
-            model_size=total_size,
+def _transport(alias: str) -> tuple[str, Path | None]:
+    if os.name != "nt":
+        socket_path = Path(tempfile.gettempdir()) / f"cals-{os.getpid()}-{secrets.token_hex(8)}.sock"
+        return str(socket_path), socket_path
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return str(probe.getsockname()[1]), None
+
+
+def create_runtime(config: CalsConfig, alias: str, paths: Mapping[str, Path]) -> LlamaRuntime:
+    validate_llama_server_install(config)
+    endpoint, socket_path = _transport(alias)
+    api_key = secrets.token_urlsafe(32)
+    command = build_server_command(config, alias, paths, endpoint, api_key)
+    model = config.models[alias]
+    model_size = paths[alias].stat().st_size
+    if model.multimodal.projector is not None:
+        model_size += paths[projector_path_key(alias)].stat().st_size
+    if model.speculative.mode == "draft_dflash":
+        model_size += paths[dflash_path_key(alias)].stat().st_size
+    elif model.speculative.model is not None:
+        model_size += paths[model.speculative.model].stat().st_size
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
         )
+    except OSError as error:
+        raise CalsRuntimeError(f"Failed to start CALS llama-server for {alias!r}: {error}") from error
+    runtime = LlamaRuntime(alias, config, paths, model_size, endpoint, api_key, socket_path, process)
+    runtime.start_log_drain()
+    try:
+        runtime.wait_ready()
+        return runtime
     except Exception as error:
-        logger.exception("Failed to create CALS runtime for %s: %s", alias, error)
-        for loaded in (target, draft):
-            if loaded is not None:
-                try:
-                    loaded.close()
-                except Exception:
-                    logger.exception("Failed to close partially loaded CALS runtime for %s.", alias)
-        if isinstance(error, (CalsDependencyError, CalsRuntimeError)):
-            raise
-        raise CalsRuntimeError(f"Failed to create CALS runtime for {alias!r}: {error}") from error
+        runtime.close()
+        if model.speculative.mode == "draft_dflash":
+            raise CalsRuntimeError(
+                f"CALS DFlash startup failed for {alias!r}; no non-speculative fallback was attempted: {error}"
+            ) from error
+        raise

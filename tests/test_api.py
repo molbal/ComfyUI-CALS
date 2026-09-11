@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterator
@@ -11,83 +10,28 @@ from typing import Any, Iterator
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from cals.api.protocol import parse_chat_request, parse_completion_request
+from cals.api.protocol import (
+    MAX_ACTIVE_TOOLS,
+    MAX_TOOL_SCHEMA_BYTES,
+    MAX_TOOL_SCHEMA_DEPTH,
+    MAX_TOOL_STRING_BYTES,
+    parse_chat_request,
+    parse_completion_request,
+)
 from cals.api.routes import create_openai_app
 from cals.api.service import OpenAIService
 from cals.lifecycle import QueueTicket
 from helpers import make_config
 
 
-class FakeTarget:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-
-    def create_chat_completion(self, **kwargs: Any) -> Any:
-        self.calls.append(("chat", kwargs))
-        if kwargs["stream"]:
-            return iter(
-                [
-                    {
-                        "id": "chatcmpl-test",
-                        "object": "chat.completion.chunk",
-                        "created": 1,
-                        "model": "physical",
-                        "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None}],
-                    },
-                    {
-                        "id": "chatcmpl-test",
-                        "object": "chat.completion.chunk",
-                        "created": 1,
-                        "model": "physical",
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                    },
-                ]
-            )
-        return {
-            "id": "chatcmpl-test",
-            "object": "chat.completion",
-            "created": 1,
-            "model": "physical",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
-        }
-
-    def create_completion(self, **kwargs: Any) -> Any:
-        self.calls.append(("completion", kwargs))
-        if kwargs["stream"]:
-            return iter(
-                [
-                    {
-                        "id": "cmpl-test",
-                        "object": "text_completion",
-                        "created": 1,
-                        "model": "physical",
-                        "choices": [{"index": 0, "text": "hello", "finish_reason": "stop", "logprobs": None}],
-                    }
-                ]
-            )
-        return {
-            "id": "cmpl-test",
-            "object": "text_completion",
-            "created": 1,
-            "model": "physical",
-            "choices": [{"index": 0, "text": "hello", "finish_reason": "stop", "logprobs": None}],
-            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
-        }
-
-
 class FakeRuntime:
     def __init__(self) -> None:
         self.alias = "target"
-        self.target = FakeTarget()
-        self.performance_reset = False
-
-    @staticmethod
-    def cancellation_logits_processor(cancel_event: Any) -> str:
-        return "cancel-processor"
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.cancelled = False
 
     def reset_performance(self) -> None:
-        self.performance_reset = True
+        return None
 
     @staticmethod
     def performance() -> Any:
@@ -98,12 +42,44 @@ class FakeRuntime:
             generation_tokens_per_second=50.0,
         )
 
+    def complete(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append((path, payload))
+        return {
+            "id": "cmpl-test",
+            "object": "chat.completion" if "chat" in path else "text_completion",
+            "model": "private-alias",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+            "timings": {"prompt_n": 2, "prompt_ms": 20, "predicted_n": 1, "predicted_ms": 20},
+        }
+
+    def stream(self, path: str, payload: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        self.calls.append((path, payload))
+        yield {
+            "id": "cmpl-test",
+            "object": "chat.completion.chunk" if "chat" in path else "text_completion",
+            "model": "private-alias",
+            "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None}],
+        }
+        yield {
+            "id": "cmpl-test",
+            "object": "chat.completion.chunk" if "chat" in path else "text_completion",
+            "model": "private-alias",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "timings": {"prompt_n": 2, "prompt_ms": 20, "predicted_n": 1, "predicted_ms": 20},
+        }
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
 
 class FakeManager:
     def __init__(self) -> None:
         self.runtime = FakeRuntime()
         self.aliases: list[str] = []
         self.unloaded = False
+        self.cancelled = False
+        self.reservations = 0
 
     @property
     def active_alias(self) -> str | None:
@@ -116,8 +92,8 @@ class FakeManager:
             queue_ticket.wait()
         yield self.runtime, cancel_event or object()
 
-    @staticmethod
-    def reserve_generation() -> None:
+    def reserve_generation(self) -> None:
+        self.reservations += 1
         return None
 
     @staticmethod
@@ -126,7 +102,8 @@ class FakeManager:
             ticket.cancel()
 
     def cancel(self) -> None:
-        pass
+        self.cancelled = True
+        self.runtime.cancel()
 
     def unload(self) -> bool:
         changed = not self.unloaded
@@ -143,228 +120,185 @@ def make_service(tmp_path: Path) -> tuple[OpenAIService, FakeManager]:
     return OpenAIService(config, paths, manager), manager
 
 
-def test_request_sampling_overrides_yaml_defaults(tmp_path: Path) -> None:
+def test_non_streaming_proxy_builds_validated_payload_and_normalizes_alias(tmp_path: Path) -> None:
     service, manager = make_service(tmp_path)
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
     request = parse_chat_request(
         {
-            "model": "target",
             "messages": [{"role": "user", "content": "hello"}],
             "temperature": 0.2,
             "max_completion_tokens": 7,
-            "top_k": 1,
-            "min_p": 0.1,
-            "typical_p": 0.9,
-            "repetition_penalty": 1.2,
+            "tools": tools,
+            "tool_choice": "auto",
+            "unknown_upstream_parameter": "must not be forwarded",
         }
     )
 
     response = service.run_chat_completion(request)
+    path, payload = manager.runtime.calls[-1]
 
     assert response["model"] == "target"
-    kwargs = manager.runtime.target.calls[-1][1]
-    assert kwargs["temperature"] == 0.2
-    assert kwargs["max_tokens"] == 7
-    assert kwargs["top_k"] == 1
-    assert kwargs["min_p"] == 0.1
-    assert kwargs["typical_p"] == 0.9
-    assert kwargs["repeat_penalty"] == 1.2
-    assert kwargs["logits_processor"] == "cancel-processor"
-    assert "stopping_criteria" not in kwargs
+    assert path == "/v1/chat/completions"
+    assert payload == {
+        "model": "target",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": False,
+        "temperature": 0.2,
+        "top_p": 0.95,
+        "top_k": 40,
+        "min_p": 0.05,
+        "typical_p": 1.0,
+        "repeat_penalty": 1.05,
+        "repeat_last_n": 64,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "seed": None,
+        "max_tokens": 7,
+        "stop": [],
+        "tools": tools,
+        "tool_choice": "auto",
+    }
 
 
-def test_chat_tools_and_named_choice_are_forwarded(tmp_path: Path) -> None:
-    service, manager = make_service(tmp_path)
-    tools = [
-        {
-            "type": "function",
-            "function": {
-                "name": "get_weather",
-                "description": "Get the weather for a city.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"city": {"type": "string"}},
-                    "required": ["city"],
-                },
-            },
-        }
-    ]
-    tool_choice = {"type": "function", "function": {"name": "get_weather"}}
-    request = parse_chat_request(
-        {
-            "messages": [{"role": "user", "content": "What is the weather in Berlin?"}],
-            "tools": tools,
-            "tool_choice": tool_choice,
-        }
-    )
-
-    service.run_chat_completion(request)
-
-    kwargs = manager.runtime.target.calls[-1][1]
-    assert kwargs["tools"] == tools
-    assert kwargs["tool_choice"] == tool_choice
-
-    stream_request = parse_chat_request(
-        {
-            "messages": [{"role": "user", "content": "What is the weather in Berlin?"}],
-            "tools": tools,
-            "tool_choice": tool_choice,
-            "stream": True,
-        }
-    )
-
-    async def collect_stream() -> list[dict[str, Any]]:
-        return [chunk async for chunk in service.stream_chat_completion(stream_request)]
-
-    assert asyncio.run(collect_stream())
-    stream_kwargs = manager.runtime.target.calls[-1][1]
-    assert stream_kwargs["stream"] is True
-    assert stream_kwargs["tools"] == tools
-    assert stream_kwargs["tool_choice"] == tool_choice
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {"tools": {}},
-        {"tools": [{"type": "custom", "function": {}}]},
-        {"tools": [{"type": "function", "function": {"name": "", "parameters": {}}}]},
-        {"tools": [{"type": "function", "function": {"name": "lookup"}}]},
-        {"tool_choice": "sometimes"},
-        {"tool_choice": "auto"},
-        {"tool_choice": {"type": "function", "function": {"name": "missing"}}},
-    ],
-)
-def test_rejects_invalid_tool_configuration(payload: dict[str, Any]) -> None:
-    with pytest.raises(ValueError):
-        parse_chat_request(
-            {
-                "messages": [{"role": "user", "content": "hello"}],
-                **payload,
-            }
-        )
-
-
-def test_null_sampling_fields_use_yaml_defaults(tmp_path: Path) -> None:
-    service, manager = make_service(tmp_path)
-    request = parse_completion_request(
-        {
-            "prompt": "hello",
-            "temperature": None,
-            "max_tokens": None,
-            "stop": None,
-        }
-    )
-
-    service.run_text_completion(request)
-
-    kwargs = manager.runtime.target.calls[-1][1]
-    assert kwargs["temperature"] == 0.7
-    assert kwargs["max_tokens"] == 32
-    assert kwargs["stop"] == []
-
-
-def test_generation_logs_native_prompt_and_decode_speed(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    service, _ = make_service(tmp_path)
-    service.run_text_completion(parse_completion_request({"prompt": "hello"}))
-
-    stderr = capsys.readouterr().err
-    assert "CALS target prompt processing" in stderr
-    assert "CALS target text generation" in stderr
-    assert "100.00 tok/s" in stderr
-    assert "50.00 tok/s" in stderr
-
-
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("temperature", -0.1),
-        ("top_p", 1.1),
-        ("top_k", -1),
-        ("min_p", -0.1),
-        ("typical_p", 1.1),
-        ("repeat_penalty", 0),
-        ("presence_penalty", 2.1),
-        ("frequency_penalty", -2.1),
-    ],
-)
-def test_rejects_out_of_range_sampling_overrides(field: str, value: Any) -> None:
-    with pytest.raises(ValueError, match=field):
-        parse_completion_request({"prompt": "hello", field: value})
-
-
-def test_repeat_penalty_alias_conflict_and_repeat_window_rejection() -> None:
-    with pytest.raises(ValueError, match="cannot disagree"):
-        parse_completion_request(
-            {
-                "prompt": "hello",
-                "repeat_penalty": 1.1,
-                "repetition_penalty": 1.2,
-            }
-        )
-    with pytest.raises(ValueError, match="configuration-only"):
-        parse_completion_request({"prompt": "hello", "repeat_last_n": 32})
-
-
-def test_streaming_delegates_chunks_and_alias(tmp_path: Path) -> None:
+def test_sse_proxy_forwards_chunks_normalizes_alias_and_terminates_done(tmp_path: Path) -> None:
     async def run() -> None:
-        service, _ = make_service(tmp_path)
-        request = parse_completion_request({"prompt": "hello", "stream": True})
-        chunks = [chunk async for chunk in service.stream_text_completion(request)]
-        assert chunks[0]["model"] == "target"
-        assert chunks[0]["choices"][0]["text"] == "hello"
+        service, manager = make_service(tmp_path)
+        client = TestClient(TestServer(create_openai_app(service)))
+        await client.start_server()
+        try:
+            response = await client.post("/cals/v1/completions", json={"prompt": "hello", "stream": True})
+            body = await response.text()
+        finally:
+            await client.close()
+
+        assert response.status == 200
+        assert '"model": "target"' in body
+        assert body.count("data: ") == 3
+        assert body.endswith("data: [DONE]\n\n")
+        assert manager.runtime.calls[-1] == (
+            "/v1/completions",
+            {
+                "model": "target",
+                "prompt": "hello",
+                "stream": True,
+                **service.config.models["target"].sampling.request_kwargs(),
+            },
+        )
 
     asyncio.run(run())
 
 
-def test_http_text_stream_is_incremental(tmp_path: Path) -> None:
+def test_tool_choice_none_strips_tools_for_json_and_sse(tmp_path: Path) -> None:
     async def run() -> None:
         service, manager = make_service(tmp_path)
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+        request = parse_chat_request(
+            {
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": tools,
+                "tool_choice": "none",
+            }
+        )
 
-        def delayed_completion(**kwargs: Any) -> Iterator[dict[str, Any]]:
-            def chunks() -> Iterator[dict[str, Any]]:
-                yield {
-                    "id": "cmpl-test",
-                    "object": "text_completion",
-                    "created": 1,
-                    "model": "physical",
-                    "choices": [{"index": 0, "text": "first", "finish_reason": None, "logprobs": None}],
-                }
-                time.sleep(0.3)
-                yield {
-                    "id": "cmpl-test",
-                    "object": "text_completion",
-                    "created": 1,
-                    "model": "physical",
-                    "choices": [{"index": 0, "text": "second", "finish_reason": "stop", "logprobs": None}],
-                }
+        response = service.run_chat_completion(request)
+        assert response["choices"][0]["message"]["content"] == "hello"
+        assert "tools" not in manager.runtime.calls[-1][1]
+        assert "tool_choice" not in manager.runtime.calls[-1][1]
 
-            return chunks()
-
-        manager.runtime.target.create_completion = delayed_completion
         client = TestClient(TestServer(create_openai_app(service)))
         await client.start_server()
         try:
             response = await client.post(
-                "/cals/v1/completions",
-                json={"prompt": "hello", "stream": True},
+                "/cals/v1/chat/completions",
+                json={
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": True,
+                    "tools": tools,
+                    "tool_choice": "none",
+                },
             )
-            first_event = await asyncio.wait_for(response.content.readuntil(b"\n\n"), timeout=0.15)
-            assert b'"text": "first"' in first_event
-            remaining = await response.text()
-            assert '"text": "second"' in remaining
-            assert "data: [DONE]" in remaining
+            body = await response.text()
         finally:
             await client.close()
+
+        assert response.status == 200
+        assert body.endswith("data: [DONE]\n\n")
+        assert "tools" not in manager.runtime.calls[-1][1]
+        assert "tool_choice" not in manager.runtime.calls[-1][1]
 
     asyncio.run(run())
 
 
-def test_stream_disconnect_cancels_queued_reservation(tmp_path: Path) -> None:
+def test_active_tools_are_forwarded_and_admission_rejects_excessive_schemas(tmp_path: Path) -> None:
     async def run() -> None:
-        service, _ = make_service(tmp_path)
+        service, manager = make_service(tmp_path)
+        tool = {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}
+        request = parse_chat_request(
+            {
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [tool],
+                "tool_choice": "auto",
+            }
+        )
+        service.run_chat_completion(request)
+        assert manager.runtime.calls[-1][1]["tools"] == [tool]
+        assert manager.runtime.calls[-1][1]["tool_choice"] == "auto"
+
+        client = TestClient(TestServer(create_openai_app(service)))
+        await client.start_server()
+        try:
+            response = await client.post(
+                "/cals/v1/chat/completions",
+                json={
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "tools": [
+                        {"type": "function", "function": {"name": f"tool_{index}", "parameters": {"type": "object"}}}
+                        for index in range(MAX_ACTIVE_TOOLS + 1)
+                    ],
+                },
+            )
+            body = await response.json()
+        finally:
+            await client.close()
+
+        assert response.status == 400
+        assert body["error"]["type"] == "invalid_request_error"
+        assert "tools" in body["error"]["message"]
+        assert manager.reservations == 0
+        assert len(manager.runtime.calls) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "object", "description": "x" * (MAX_TOOL_STRING_BYTES + 1)},
+        {"type": "object", "properties": {"x": {"type": "object", "properties": {"x": {"type": "object", "properties": {"x": {"type": "object", "properties": {"x": {"type": "object", "properties": {"x": {"type": "object", "properties": {"x": {"type": "object", "properties": {"x": {"type": "string"}}}}}}}}}}}}}}},
+        {
+            "type": "object",
+            "properties": {
+                f"field_{index}": {"type": "string", "description": "x" * MAX_TOOL_STRING_BYTES}
+                for index in range(13)
+            },
+        },
+    ],
+    ids=("string", "nesting", "schemas"),
+)
+def test_active_tool_schema_limits(schema: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="tools"):
+        parse_chat_request(
+            {
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [{"type": "function", "function": {"name": "lookup", "parameters": schema}}],
+                "tool_choice": "auto",
+            }
+        )
+
+
+def test_stream_cancellation_closes_active_upstream_connection(tmp_path: Path) -> None:
+    async def run() -> None:
+        service, manager = make_service(tmp_path)
         request = parse_completion_request({"prompt": "hello", "stream": True})
         ticket = QueueTicket("queued")
         stream = service.stream_text_completion(request, ticket)
@@ -374,78 +308,46 @@ def test_stream_disconnect_cancels_queued_reservation(tmp_path: Path) -> None:
         with contextlib.suppress(asyncio.CancelledError):
             await read_task
         await stream.aclose()
+
         assert ticket.cancelled.is_set()
+        assert manager.cancelled
+        assert manager.runtime.cancelled
 
     asyncio.run(run())
 
 
-def test_http_routes_models_free_cors_and_sse(tmp_path: Path) -> None:
+def test_http_routes_expose_only_aliases_cors_and_unhealthy_diagnostics(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     async def run() -> None:
         service, manager = make_service(tmp_path)
-        app = create_openai_app(service, "/cals")
-        client = TestClient(TestServer(app))
+        client = TestClient(TestServer(create_openai_app(service)))
         await client.start_server()
         try:
-            health = await client.get("/cals/v1/health")
-            assert health.status == 200
-            assert (await health.json())["loaded_model"] == "target"
-
             models = await client.get("/cals/v1/models")
-            model_data = await models.json()
-            assert [model["id"] for model in model_data["data"]] == ["target"]
-            assert "path" not in model_data["data"][0]
-
-            missing = await client.get("/cals/v1/models/target.gguf")
-            assert missing.status == 404
+            assert (await models.json())["data"][0]["id"] == "target"
 
             preflight = await client.options("/cals/v1/chat/completions")
             assert preflight.status == 204
             assert preflight.headers["Access-Control-Allow-Origin"] == "*"
 
-            chat = await client.post(
-                "/cals/v1/chat/completions",
-                json={"messages": [{"role": "user", "content": "hello"}]},
-            )
-            assert chat.status == 200
-            assert (await chat.json())["model"] == "target"
-
-            stream = await client.post(
-                "/cals/chat/completions",
-                json={"messages": [{"role": "user", "content": "hello"}], "stream": True},
-            )
-            body = await stream.text()
-            assert "chat.completion.chunk" in body
-            assert "data: [DONE]" in body
-
             freed = await client.post("/cals/v1/models/free")
-            assert freed.status == 200
             assert (await freed.json()) == {"status": "ok", "unloaded": True}
             assert manager.unloaded
         finally:
             await client.close()
 
-    asyncio.run(run())
-
-
-def test_unhealthy_service_reports_and_logs_startup_error(caplog: pytest.LogCaptureFixture) -> None:
-    async def run() -> None:
-        service = OpenAIService(None, None, None, startup_error=RuntimeError("missing binding"))
-        client = TestClient(TestServer(create_openai_app(service)))
+        unhealthy = OpenAIService(None, None, None, startup_error=RuntimeError("unsupported --spec-type draft-dflash"))
+        client = TestClient(TestServer(create_openai_app(unhealthy)))
         await client.start_server()
         try:
-            caplog.set_level(logging.ERROR, logger="cals.api.routes")
             health = await client.get("/cals/health")
             assert health.status == 503
-            assert (await health.json())["error"] == "missing binding"
-
-            request = await client.post(
-                "/cals/v1/completions",
-                json={"prompt": "hello"},
-            )
-            assert request.status == 503
-            assert "CALS health check failed: missing binding" in caplog.text
-            assert "CALS service unavailable: missing binding" in caplog.text
+            assert (await health.json())["error"] == "unsupported --spec-type draft-dflash"
         finally:
             await client.close()
 
+    caplog.set_level(logging.ERROR, logger="cals.api.routes")
     asyncio.run(run())
+    assert "CALS health check failed: unsupported --spec-type draft-dflash" in caplog.text

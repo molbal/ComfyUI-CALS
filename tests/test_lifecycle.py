@@ -28,10 +28,14 @@ class FakeRuntime:
         self.draft = None
         self.model_size = size
         self.closed = False
+        self.cancelled = False
 
     def close(self) -> None:
         self.closed = True
         self.target.close()
+
+    def cancel(self) -> None:
+        self.cancelled = True
 
 
 class FakeModelManagement:
@@ -183,7 +187,7 @@ def test_patcher_contract_and_explicit_unload(tmp_path: Path) -> None:
 
 
 def test_patcher_size_includes_multimodal_projector(tmp_path: Path) -> None:
-    config, paths = make_config(tmp_path, projector=True)
+    config, paths = make_config(tmp_path, projector=True, dflash=True)
     manager = RuntimeManager(config, paths, lambda *_: None, FakeModelManagement())
 
     assert manager.runtime_size("target") == sum(path.stat().st_size for path in paths.values())
@@ -209,6 +213,7 @@ def test_detach_cancels_inflight_generation_before_close(tmp_path: Path) -> None
     worker.join(timeout=5)
 
     assert released.is_set()
+    assert runtimes[0].cancelled
     assert runtimes[0].closed
 
 

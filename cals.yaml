@@ -1,8 +1,15 @@
-version: 1
+version: 2
 
 server:
   prefix: /cals
   default_model: qwen3-8b
+
+# Set this to one exact installed stock llama-server executable. CALS never
+# searches PATH or falls back to llama-cli, llama-cpp-python, or router mode.
+llama_server:
+  executable: 'C:\llama.cpp\build\bin\llama-server.exe'
+  startup_timeout: 300
+  shutdown_timeout: 30
 
 models:
   qwen3-8b:
@@ -40,8 +47,14 @@ models:
       mode: draft_model
       model: qwen3-0.6b
       num_pred_tokens: 4
+      min_pred_tokens: 0
+      min_probability: 0.0
       max_ngram_size: 2
       top_k: 1
+      n_gpu_layers: -1
+      device: null
+      type_k: null
+      type_v: null
 
   qwen3-0.6b:
     file: Qwen3-0.6B-BF16.gguf

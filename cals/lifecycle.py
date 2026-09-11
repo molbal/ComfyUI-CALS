@@ -10,7 +10,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 import torch
 
-from .config import CalsConfig, projector_path_key
+from .config import CalsConfig, dflash_path_key, projector_path_key
 from .errors import CalsUnavailableError
 from .runtime import LlamaRuntime, create_runtime
 
@@ -207,7 +207,9 @@ class RuntimeManager:
         total = self.paths[alias].stat().st_size
         if model.multimodal.projector is not None:
             total += self.paths[projector_path_key(alias)].stat().st_size
-        if model.speculative.model is not None:
+        if model.speculative.mode == "draft_dflash":
+            total += self.paths[dflash_path_key(alias)].stat().st_size
+        elif model.speculative.model is not None:
             total += self.paths[model.speculative.model].stat().st_size
         return total
 
@@ -301,8 +303,11 @@ class RuntimeManager:
         with self._state_lock:
             self._cancel_epoch += 1
             cancel_event = self._active_cancel
+            runtime = self._runtime
         if cancel_event is not None:
             cancel_event.set()
+        if runtime is not None:
+            runtime.cancel()
 
     def detach(self, patcher: CalsModelPatcher) -> None:
         with self._state_lock:

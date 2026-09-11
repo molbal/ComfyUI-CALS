@@ -1,9 +1,18 @@
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 from typing import Any
 
+
+MAX_ACTIVE_TOOLS = 32
+MAX_TOOL_SCHEMA_BYTES = 12 * 1024
+MAX_TOOL_SCHEMA_DEPTH = 8
+MAX_TOOL_SCHEMA_VALUES = 96
+MAX_TOOL_CONTAINER_ITEMS = 32
+MAX_TOOL_STRING_BYTES = 1024
+MAX_TOOL_REPETITIONS = 16
 
 _SAMPLING_FIELDS = {
     "temperature",
@@ -56,8 +65,8 @@ def _sampling(payload: dict[str, Any]) -> dict[str, Any]:
         sampling["repeat_penalty"] = repetition_penalty
     if payload.get("repeat_last_n") is not None:
         raise ValueError(
-            "Field 'repeat_last_n' is configuration-only because llama-cpp-python "
-            "does not expose a per-request repeat window."
+            "Field 'repeat_last_n' is configuration-only; CALS forwards its YAML "
+            "default to the managed llama-server."
         )
     if payload.get("max_tokens") is not None:
         sampling["max_tokens"] = payload["max_tokens"]
@@ -103,6 +112,97 @@ def _sampling(payload: dict[str, Any]) -> dict[str, Any]:
         elif not isinstance(stop, list) or any(not isinstance(item, str) for item in stop):
             raise ValueError("Field 'stop' must be a string or list of strings.")
     return sampling
+
+
+def _tool_limit_error(detail: str) -> ValueError:
+    return ValueError(
+        f"Field 'tools' {detail}. Send a smaller selected tool subset / simplified schemas."
+    )
+
+
+def _validate_tool_schema(value: Any, depth: int = 0, values: list[int] | None = None) -> None:
+    if depth > MAX_TOOL_SCHEMA_DEPTH:
+        raise _tool_limit_error(f"exceeds the maximum nesting depth of {MAX_TOOL_SCHEMA_DEPTH}")
+    if values is None:
+        values = [0]
+    values[0] += 1
+    if values[0] > MAX_TOOL_SCHEMA_VALUES:
+        raise _tool_limit_error(f"exceeds {MAX_TOOL_SCHEMA_VALUES} schema values")
+
+    if isinstance(value, str):
+        if len(value.encode("utf-8")) > MAX_TOOL_STRING_BYTES:
+            raise _tool_limit_error(
+                f"contains a string longer than {MAX_TOOL_STRING_BYTES} UTF-8 bytes"
+            )
+        return
+    if value is None or isinstance(value, (bool, int, float)):
+        return
+    if isinstance(value, list):
+        if len(value) > MAX_TOOL_CONTAINER_ITEMS:
+            raise _tool_limit_error(
+                f"contains a container with more than {MAX_TOOL_CONTAINER_ITEMS} values"
+            )
+        for item in value:
+            _validate_tool_schema(item, depth + 1, values)
+        return
+    if isinstance(value, dict):
+        if len(value) > MAX_TOOL_CONTAINER_ITEMS:
+            raise _tool_limit_error(
+                f"contains a container with more than {MAX_TOOL_CONTAINER_ITEMS} values"
+            )
+        for key, item in value.items():
+            if len(key.encode("utf-8")) > MAX_TOOL_STRING_BYTES:
+                raise _tool_limit_error(
+                    f"contains a string longer than {MAX_TOOL_STRING_BYTES} UTF-8 bytes"
+                )
+            _validate_tool_schema(item, depth + 1, values)
+        return
+    raise ValueError("Field 'tools' JSON schema values must be JSON values.")
+
+
+def _validate_schema_repetitions(schema: dict[str, Any]) -> None:
+    for key in ("minItems", "maxItems", "minLength", "maxLength"):
+        value = schema.get(key)
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"Field 'tools' JSON schema {key!r} must be a non-negative integer.")
+            if value > MAX_TOOL_REPETITIONS:
+                raise _tool_limit_error(
+                    f"uses {key} above the maximum of {MAX_TOOL_REPETITIONS}"
+                )
+    for value in schema.values():
+        if isinstance(value, dict):
+            _validate_schema_repetitions(value)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict):
+                    _validate_schema_repetitions(item)
+
+
+def _validate_active_tools(tools: list[dict[str, Any]]) -> None:
+    if len(tools) > MAX_ACTIVE_TOOLS:
+        raise _tool_limit_error(f"contains more than {MAX_ACTIVE_TOOLS} active functions")
+    schema_bytes = 0
+    for tool in tools:
+        function = tool["function"]
+        for value in (function["name"], function.get("description")):
+            if value is not None and len(value.encode("utf-8")) > MAX_TOOL_STRING_BYTES:
+                raise _tool_limit_error(
+                    f"contains a string longer than {MAX_TOOL_STRING_BYTES} UTF-8 bytes"
+                )
+        schema = function["parameters"]
+        encoded_schema = json.dumps(
+            schema,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        schema_bytes += len(encoded_schema)
+        if schema_bytes > MAX_TOOL_SCHEMA_BYTES:
+            raise _tool_limit_error(
+                f"schemas exceed {MAX_TOOL_SCHEMA_BYTES} UTF-8 bytes in total"
+            )
+        _validate_tool_schema(schema)
+        _validate_schema_repetitions(schema)
 
 
 def _tools(payload: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, str | dict[str, Any] | None]:
@@ -152,6 +252,10 @@ def _tools(payload: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, str | 
             tool_choice = dict(tool_choice)
         else:
             raise ValueError("Field 'tool_choice' must be a string or object.")
+    if tool_choice == "none":
+        return None, None
+    if tools is not None:
+        _validate_active_tools(tools)
     return tools, tool_choice
 
 

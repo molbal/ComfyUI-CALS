@@ -46,13 +46,24 @@ _SAMPLING_DEFAULTS = {
 _SPECULATIVE_DEFAULTS = {
     "mode": "off",
     "model": None,
+    "file": None,
     "num_pred_tokens": 8,
+    "min_pred_tokens": 0,
+    "min_probability": 0.0,
     "max_ngram_size": 2,
     "top_k": 1,
+    "n_gpu_layers": -1,
+    "device": None,
+    "type_k": None,
+    "type_v": None,
 }
 _MULTIMODAL_DEFAULTS = {
     "projector": None,
     "use_gpu": True,
+}
+_LLAMA_SERVER_DEFAULTS = {
+    "startup_timeout": 300,
+    "shutdown_timeout": 30,
 }
 
 
@@ -78,6 +89,13 @@ class ServerConfig:
 
 
 @dataclass(frozen=True)
+class LlamaServerConfig:
+    executable: Path
+    startup_timeout: int
+    shutdown_timeout: int
+
+
+@dataclass(frozen=True)
 class RuntimeConfig:
     n_ctx: int
     n_gpu_layers: int
@@ -90,8 +108,8 @@ class RuntimeConfig:
     offload_kqv: bool
     use_mmap: bool
     use_mlock: bool
-    type_k: str | int | None
-    type_v: str | int | None
+    type_k: str | None
+    type_v: str | None
     verbose: bool
 
 
@@ -110,7 +128,7 @@ class SamplingConfig:
     max_tokens: int
     stop: tuple[str, ...] = field(default_factory=tuple)
 
-    def llama_kwargs(self) -> dict[str, Any]:
+    def request_kwargs(self) -> dict[str, Any]:
         return {
             "temperature": self.temperature,
             "top_p": self.top_p,
@@ -118,6 +136,7 @@ class SamplingConfig:
             "min_p": self.min_p,
             "typical_p": self.typical_p,
             "repeat_penalty": self.repeat_penalty,
+            "repeat_last_n": self.repeat_last_n,
             "presence_penalty": self.presence_penalty,
             "frequency_penalty": self.frequency_penalty,
             "seed": self.seed,
@@ -130,9 +149,16 @@ class SamplingConfig:
 class SpeculativeConfig:
     mode: str
     model: str | None
+    file: str | None
     num_pred_tokens: int
+    min_pred_tokens: int
+    min_probability: float
     max_ngram_size: int
     top_k: int
+    n_gpu_layers: int
+    device: str | None
+    type_k: str | None
+    type_v: str | None
 
 
 @dataclass(frozen=True)
@@ -155,6 +181,7 @@ class ModelConfig:
 class CalsConfig:
     version: int
     server: ServerConfig
+    llama_server: LlamaServerConfig
     models: Mapping[str, ModelConfig]
     path: Path
 
@@ -215,14 +242,17 @@ def _boolean(value: Any, name: str) -> bool:
     return value
 
 
+def _ggml_type(value: Any, name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise CalsConfigError(f"{name} must be a GGML type name or null.")
+    return value
+
+
 def _parse_runtime(value: Any, name: str) -> RuntimeConfig:
     raw = _mapping(value, name, set(_RUNTIME_DEFAULTS))
     values = {**_RUNTIME_DEFAULTS, **raw}
-    type_k = values["type_k"]
-    type_v = values["type_v"]
-    for kv_name, kv_value in (("type_k", type_k), ("type_v", type_v)):
-        if kv_value is not None and (isinstance(kv_value, bool) or not isinstance(kv_value, (str, int))):
-            raise CalsConfigError(f"{name}.{kv_name} must be a GGML type name, integer, or null.")
     return RuntimeConfig(
         n_ctx=_integer(values["n_ctx"], f"{name}.n_ctx", 1),
         n_gpu_layers=_integer(values["n_gpu_layers"], f"{name}.n_gpu_layers", -1),
@@ -235,8 +265,8 @@ def _parse_runtime(value: Any, name: str) -> RuntimeConfig:
         offload_kqv=_boolean(values["offload_kqv"], f"{name}.offload_kqv"),
         use_mmap=_boolean(values["use_mmap"], f"{name}.use_mmap"),
         use_mlock=_boolean(values["use_mlock"], f"{name}.use_mlock"),
-        type_k=type_k,
-        type_v=type_v,
+        type_k=_ggml_type(values["type_k"], f"{name}.type_k"),
+        type_v=_ggml_type(values["type_v"], f"{name}.type_v"),
         verbose=_boolean(values["verbose"], f"{name}.verbose"),
     )
 
@@ -272,21 +302,38 @@ def _parse_speculative(value: Any, name: str) -> SpeculativeConfig:
     raw = _mapping(value, name, set(_SPECULATIVE_DEFAULTS))
     values = {**_SPECULATIVE_DEFAULTS, **raw}
     mode = values["mode"]
-    if mode not in {"off", "prompt_lookup", "draft_model"}:
-        raise CalsConfigError(f"{name}.mode must be off, prompt_lookup, or draft_model.")
+    if mode not in {"off", "prompt_lookup", "draft_model", "draft_dflash"}:
+        raise CalsConfigError(f"{name}.mode must be off, prompt_lookup, draft_model, or draft_dflash.")
     model = values["model"]
+    file = values["file"]
     if model is not None and not isinstance(model, str):
         raise CalsConfigError(f"{name}.model must be an alias or null.")
+    if file is not None:
+        file = _validate_model_file(file, f"{name}.file")
     if mode == "draft_model" and not model:
         raise CalsConfigError(f"{name}.model is required for draft_model mode.")
+    if mode == "draft_dflash" and file is None:
+        raise CalsConfigError(f"{name}.file is required for draft_dflash mode.")
     if mode != "draft_model" and model is not None:
         raise CalsConfigError(f"{name}.model is only valid for draft_model mode.")
+    if mode != "draft_dflash" and file is not None:
+        raise CalsConfigError(f"{name}.file is only valid for draft_dflash mode.")
+    device = values["device"]
+    if device is not None and (not isinstance(device, str) or not device):
+        raise CalsConfigError(f"{name}.device must be a non-empty device list or null.")
     return SpeculativeConfig(
         mode=mode,
         model=model,
+        file=file,
         num_pred_tokens=_integer(values["num_pred_tokens"], f"{name}.num_pred_tokens", 1),
+        min_pred_tokens=_integer(values["min_pred_tokens"], f"{name}.min_pred_tokens", 0),
+        min_probability=_number(values["min_probability"], f"{name}.min_probability", 0.0, 1.0),
         max_ngram_size=_integer(values["max_ngram_size"], f"{name}.max_ngram_size", 1),
         top_k=_integer(values["top_k"], f"{name}.top_k", 1),
+        n_gpu_layers=_integer(values["n_gpu_layers"], f"{name}.n_gpu_layers", -1),
+        device=device,
+        type_k=_ggml_type(values["type_k"], f"{name}.type_k"),
+        type_v=_ggml_type(values["type_v"], f"{name}.type_v"),
     )
 
 
@@ -319,6 +366,23 @@ def _validate_model_file(value: Any, name: str) -> str:
     return value
 
 
+def _parse_llama_server(value: Any) -> LlamaServerConfig:
+    raw = _mapping(value, "llama_server", {"executable", *set(_LLAMA_SERVER_DEFAULTS)})
+    values = {**_LLAMA_SERVER_DEFAULTS, **raw}
+    executable = values.get("executable")
+    if not isinstance(executable, str) or not executable:
+        raise CalsConfigError("llama_server.executable must be an absolute executable path.")
+    posix_path = PurePosixPath(executable)
+    windows_path = PureWindowsPath(executable)
+    if not posix_path.is_absolute() and not windows_path.is_absolute():
+        raise CalsConfigError("llama_server.executable must be an absolute executable path.")
+    return LlamaServerConfig(
+        executable=Path(executable),
+        startup_timeout=_integer(values["startup_timeout"], "llama_server.startup_timeout", 1),
+        shutdown_timeout=_integer(values["shutdown_timeout"], "llama_server.shutdown_timeout", 1),
+    )
+
+
 def load_config(path: str | os.PathLike[str] | None = None) -> CalsConfig:
     config_path = Path(path or os.environ.get("CALS_CONFIG") or Path(__file__).parents[1] / "cals.yaml").resolve()
     try:
@@ -329,10 +393,10 @@ def load_config(path: str | os.PathLike[str] | None = None) -> CalsConfig:
     except yaml.YAMLError as error:
         raise CalsConfigError(f"Invalid YAML in {config_path}: {error}") from error
 
-    root = _mapping(document, "config", {"version", "server", "models"})
+    root = _mapping(document, "config", {"version", "server", "llama_server", "models"})
     version = _integer(root.get("version"), "version")
-    if version != 1:
-        raise CalsConfigError(f"Unsupported CALS config version {version}; expected 1.")
+    if version != 2:
+        raise CalsConfigError(f"Unsupported CALS config version {version}; expected 2.")
 
     server_raw = _mapping(root.get("server"), "server", {"prefix", "default_model"})
     prefix = server_raw.get("prefix", "/cals")
@@ -379,6 +443,7 @@ def load_config(path: str | os.PathLike[str] | None = None) -> CalsConfig:
     return CalsConfig(
         version=version,
         server=ServerConfig(prefix=prefix, default_model=default_model),
+        llama_server=_parse_llama_server(root.get("llama_server")),
         models=models,
         path=config_path,
     )
@@ -395,13 +460,9 @@ def get_text_encoder_roots() -> list[Path]:
     return roots
 
 
-def _resolve_relative_path(
-    relative_file: str,
-    description: str,
-    roots: Iterable[Path],
-) -> Path:
+def _resolve_relative_path(relative_file: str, description: str, roots: Iterable[Path]) -> Path:
     relative = Path(relative_file)
-    model_roots = [Path(root).resolve() for root in (roots if roots is not None else get_text_encoder_roots())]
+    model_roots = [Path(root).resolve() for root in roots]
     for root in model_roots:
         candidate = (root / relative).resolve()
         try:
@@ -419,12 +480,19 @@ def resolve_model_path(config: CalsConfig, alias: str, roots: Iterable[Path] | N
         relative_file = config.models[alias].file
     except KeyError as error:
         raise KeyError(f"Unknown CALS model alias {alias!r}.") from error
-    model_roots = list(roots) if roots is not None else get_text_encoder_roots()
-    return _resolve_relative_path(relative_file, f"CALS model {alias!r}", model_roots)
+    return _resolve_relative_path(
+        relative_file,
+        f"CALS model {alias!r}",
+        list(roots) if roots is not None else get_text_encoder_roots(),
+    )
 
 
 def projector_path_key(alias: str) -> str:
     return f"{alias}:projector"
+
+
+def dflash_path_key(alias: str) -> str:
+    return f"{alias}:dflash"
 
 
 def resolve_model_paths(config: CalsConfig, roots: Iterable[Path] | None = None) -> dict[str, Path]:
@@ -435,6 +503,12 @@ def resolve_model_paths(config: CalsConfig, roots: Iterable[Path] | None = None)
             paths[projector_path_key(alias)] = _resolve_relative_path(
                 model.multimodal.projector,
                 f"CALS projector for {alias!r}",
+                model_roots,
+            )
+        if model.speculative.file is not None:
+            paths[dflash_path_key(alias)] = _resolve_relative_path(
+                model.speculative.file,
+                f"CALS DFlash sidecar for {alias!r}",
                 model_roots,
             )
     return paths

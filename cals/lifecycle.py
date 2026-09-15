@@ -10,12 +10,12 @@ from typing import Any, Callable, Iterator, Mapping
 
 import torch
 
-from .config import CalsConfig, dflash_path_key, projector_path_key
-from .errors import CalsUnavailableError
-from .runtime import LlamaRuntime, create_runtime
+from .config import CalsConfig, dflash_path_key, projector_path_key, resolve_vllm_paths
+from .errors import CalsConfigError, CalsDependencyError, CalsUnavailableError
+from .runtime import LlamaRuntime, RuntimeStartup, create_runtime, validate_vllm_profile
 
 
-RuntimeFactory = Callable[[CalsConfig, str, Mapping[str, Path]], LlamaRuntime]
+RuntimeFactory = Callable[[CalsConfig, str, Mapping[str, Path], RuntimeStartup], LlamaRuntime]
 
 
 @dataclass
@@ -194,6 +194,7 @@ class RuntimeManager:
         self._switching_patcher: CalsModelPatcher | None = None
         self._patcher: CalsModelPatcher | None = None
         self._runtime: LlamaRuntime | None = None
+        self._startup: RuntimeStartup | None = None
         if self.queue_coordinator is not None:
             self.queue_coordinator.before_workflow = self.unload
 
@@ -202,8 +203,19 @@ class RuntimeManager:
         with self._state_lock:
             return self._runtime.alias if self._runtime is not None else None
 
+    @property
+    def startup_status(self) -> dict[str, Any] | None:
+        with self._state_lock:
+            startup = self._startup
+        return startup.snapshot() if startup is not None else None
+
     def runtime_size(self, alias: str) -> int:
         model = self.config.models[alias]
+        if model.runner == "vllm":
+            assert model.vllm is not None
+            return model.vllm.resident_bytes
+        assert model.multimodal is not None
+        assert model.speculative is not None
         total = self.paths[alias].stat().st_size
         if model.multimodal.projector is not None:
             total += self.paths[projector_path_key(alias)].stat().st_size
@@ -212,6 +224,18 @@ class RuntimeManager:
         elif model.speculative.model is not None:
             total += self.paths[model.speculative.model].stat().st_size
         return total
+
+    def preflight(self, alias: str) -> None:
+        model = self.config.models[alias]
+        if model.runner != "vllm":
+            return
+        try:
+            paths = resolve_vllm_paths(self.config, alias)
+            validate_vllm_profile(self.config, alias, paths)
+        except (CalsConfigError, CalsDependencyError, FileNotFoundError) as error:
+            raise CalsUnavailableError(str(error)) from error
+        with self._state_lock:
+            self.paths.update(paths)
 
     def runtime_for(self, patcher: CalsModelPatcher) -> LlamaRuntime | None:
         with self._state_lock:
@@ -225,15 +249,24 @@ class RuntimeManager:
                 raise RuntimeError("CALS patcher is no longer active.")
             if self._runtime is not None:
                 return 0
-        runtime = self.runtime_factory(self.config, patcher.alias, self.paths)
+            startup = RuntimeStartup(patcher.alias, self.config.models[patcher.alias].runner)
+            self._startup = startup
+        try:
+            runtime = self.runtime_factory(self.config, patcher.alias, self.paths, startup)
+        except Exception as error:
+            startup.fail(error)
+            raise
         with self._state_lock:
             if patcher is not self._patcher:
                 runtime.close()
                 raise RuntimeError("CALS patcher was detached while its runtime was loading.")
             self._runtime = runtime
+            if self._startup is startup:
+                self._startup = None
         return runtime.model_size
 
     def _ensure_runtime(self, alias: str) -> LlamaRuntime:
+        self.preflight(alias)
         with self._state_lock:
             if self._runtime is not None and self._runtime.alias == alias:
                 return self._runtime
@@ -304,8 +337,11 @@ class RuntimeManager:
             self._cancel_epoch += 1
             cancel_event = self._active_cancel
             runtime = self._runtime
+            startup = self._startup
         if cancel_event is not None:
             cancel_event.set()
+        if startup is not None:
+            startup.cancelled.set()
         if runtime is not None:
             runtime.cancel()
 

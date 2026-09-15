@@ -65,6 +65,19 @@ _LLAMA_SERVER_DEFAULTS = {
     "startup_timeout": 300,
     "shutdown_timeout": 30,
 }
+_VLLM_PROFILE = "syv_qwen38_single"
+_VLLM_DEFAULTS = {
+    "speculative_mode": "mtp",
+    "context_profile": "fast",
+    "prefix_cache": True,
+    "tools": True,
+    "vision": False,
+    "gpu_memory_utilization": 0.93,
+    "max_sequences": 8,
+    "resident_bytes": 25769803776,
+    "startup_timeout": 900,
+    "shutdown_timeout": 60,
+}
 
 
 class _CalsLoader(yaml.SafeLoader):
@@ -91,6 +104,27 @@ class ServerConfig:
 @dataclass(frozen=True)
 class LlamaServerConfig:
     executable: Path
+    startup_timeout: int
+    shutdown_timeout: int
+
+
+@dataclass(frozen=True)
+class VllmConfig:
+    profile: str
+    profile_root: Path
+    launcher: str
+    model_root: Path
+    model_dir: str
+    dflash_dir: str | None
+    profile_revision: str
+    speculative_mode: str
+    context_profile: str
+    prefix_cache: bool
+    tools: bool
+    vision: bool
+    gpu_memory_utilization: float
+    max_sequences: int
+    resident_bytes: int
     startup_timeout: int
     shutdown_timeout: int
 
@@ -169,12 +203,14 @@ class MultimodalConfig:
 
 @dataclass(frozen=True)
 class ModelConfig:
-    file: str
+    runner: str
+    file: str | None
     chat_format: str | None
-    runtime: RuntimeConfig
+    runtime: RuntimeConfig | None
     sampling: SamplingConfig
-    speculative: SpeculativeConfig
-    multimodal: MultimodalConfig
+    speculative: SpeculativeConfig | None
+    multimodal: MultimodalConfig | None
+    vllm: VllmConfig | None
 
 
 @dataclass(frozen=True)
@@ -383,6 +419,94 @@ def _parse_llama_server(value: Any) -> LlamaServerConfig:
     )
 
 
+def _parse_profile_relative_path(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise CalsConfigError(f"{name} must be a non-empty relative path.")
+    posix_path = PurePosixPath(value)
+    windows_path = PureWindowsPath(value)
+    if (
+        posix_path.is_absolute()
+        or windows_path.is_absolute()
+        or windows_path.drive
+        or any(part in {".", ".."} for part in (*posix_path.parts, *windows_path.parts))
+    ):
+        raise CalsConfigError(f"{name} must be a relative path without traversal.")
+    return value
+
+
+def _parse_absolute_directory_path(value: Any, name: str) -> Path:
+    if not isinstance(value, str) or not value:
+        raise CalsConfigError(f"{name} must be an absolute directory path.")
+    posix_path = PurePosixPath(value)
+    windows_path = PureWindowsPath(value)
+    if not posix_path.is_absolute() and not windows_path.is_absolute():
+        raise CalsConfigError(f"{name} must be an absolute directory path.")
+    return Path(value)
+
+
+def _parse_vllm(value: Any, name: str) -> VllmConfig:
+    raw = _mapping(
+        value,
+        name,
+        {
+            "profile",
+            "profile_root",
+            "launcher",
+            "model_root",
+            "model_dir",
+            "dflash_dir",
+            "profile_revision",
+            *set(_VLLM_DEFAULTS),
+        },
+    )
+    missing = {"profile", "profile_root", "launcher", "model_dir", "profile_revision"} - set(raw)
+    if missing:
+        raise CalsConfigError(f"{name} is missing required keys: {', '.join(sorted(missing))}.")
+    values = {**_VLLM_DEFAULTS, **raw}
+    if values["profile"] != _VLLM_PROFILE:
+        raise CalsConfigError(f"{name}.profile must be {_VLLM_PROFILE!r}.")
+    profile_root = _parse_absolute_directory_path(values["profile_root"], f"{name}.profile_root")
+    model_root = _parse_absolute_directory_path(values.get("model_root", str(profile_root)), f"{name}.model_root")
+    revision = values["profile_revision"]
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise CalsConfigError(f"{name}.profile_revision must be a 40-character lowercase git commit.")
+    speculative_mode = values["speculative_mode"]
+    if speculative_mode not in {"mtp", "dflash2", "off"}:
+        raise CalsConfigError(f"{name}.speculative_mode must be mtp, dflash2, or off.")
+    context_profile = values["context_profile"]
+    if context_profile not in {"fast", "long", "huge"}:
+        raise CalsConfigError(f"{name}.context_profile must be fast, long, or huge.")
+    dflash_dir = values.get("dflash_dir")
+    if dflash_dir is not None:
+        if speculative_mode != "dflash2":
+            raise CalsConfigError(f"{name}.dflash_dir is only valid when speculative_mode is dflash2.")
+        dflash_dir = _parse_profile_relative_path(dflash_dir, f"{name}.dflash_dir")
+    return VllmConfig(
+        profile=values["profile"],
+        profile_root=profile_root,
+        launcher=_parse_profile_relative_path(values["launcher"], f"{name}.launcher"),
+        model_root=model_root,
+        model_dir=_parse_profile_relative_path(values["model_dir"], f"{name}.model_dir"),
+        dflash_dir=dflash_dir,
+        profile_revision=revision,
+        speculative_mode=speculative_mode,
+        context_profile=context_profile,
+        prefix_cache=_boolean(values["prefix_cache"], f"{name}.prefix_cache"),
+        tools=_boolean(values["tools"], f"{name}.tools"),
+        vision=_boolean(values["vision"], f"{name}.vision"),
+        gpu_memory_utilization=_number(
+            values["gpu_memory_utilization"],
+            f"{name}.gpu_memory_utilization",
+            0.01,
+            1.0,
+        ),
+        max_sequences=_integer(values["max_sequences"], f"{name}.max_sequences", 1),
+        resident_bytes=_integer(values["resident_bytes"], f"{name}.resident_bytes", 1),
+        startup_timeout=_integer(values["startup_timeout"], f"{name}.startup_timeout", 1),
+        shutdown_timeout=_integer(values["shutdown_timeout"], f"{name}.shutdown_timeout", 1),
+    )
+
+
 def load_config(path: str | os.PathLike[str] | None = None) -> CalsConfig:
     config_path = Path(path or os.environ.get("CALS_CONFIG") or Path(__file__).parents[1] / "cals.yaml").resolve()
     try:
@@ -416,23 +540,55 @@ def load_config(path: str | os.PathLike[str] | None = None) -> CalsConfig:
         model_raw = _mapping(
             value,
             f"models.{alias}",
-            {"file", "chat_format", "runtime", "sampling", "speculative", "multimodal"},
+            {"runner", "file", "chat_format", "runtime", "sampling", "speculative", "multimodal", "vllm"},
         )
+        runner = model_raw.get("runner", "llama_server")
+        if runner not in {"llama_server", "vllm"}:
+            raise CalsConfigError(f"models.{alias}.runner must be llama_server or vllm.")
+        if runner == "vllm":
+            if any(key in model_raw for key in ("file", "chat_format", "runtime", "speculative", "multimodal")):
+                raise CalsConfigError(
+                    f"models.{alias} vllm runner only accepts runner, vllm, and sampling settings."
+                )
+            sampling = _parse_sampling(model_raw.get("sampling"), f"models.{alias}.sampling")
+            vllm = _parse_vllm(model_raw.get("vllm"), f"models.{alias}.vllm")
+            if vllm.speculative_mode != "off" and sampling.min_p != 0:
+                raise CalsConfigError(
+                    f"models.{alias}.sampling.min_p must be 0 when vllm.speculative_mode is {vllm.speculative_mode!r}."
+                )
+            models[alias] = ModelConfig(
+                runner=runner,
+                file=None,
+                chat_format=None,
+                runtime=None,
+                sampling=sampling,
+                speculative=None,
+                multimodal=None,
+                vllm=vllm,
+            )
+            continue
+        if model_raw.get("vllm") is not None:
+            raise CalsConfigError(f"models.{alias}.vllm is only valid for the vllm runner.")
         chat_format = model_raw.get("chat_format")
         if chat_format is not None and not isinstance(chat_format, str):
             raise CalsConfigError(f"models.{alias}.chat_format must be a string or null.")
         models[alias] = ModelConfig(
+            runner=runner,
             file=_validate_model_file(model_raw.get("file"), f"models.{alias}.file"),
             chat_format=chat_format,
             runtime=_parse_runtime(model_raw.get("runtime"), f"models.{alias}.runtime"),
             sampling=_parse_sampling(model_raw.get("sampling"), f"models.{alias}.sampling"),
             speculative=_parse_speculative(model_raw.get("speculative"), f"models.{alias}.speculative"),
             multimodal=_parse_multimodal(model_raw.get("multimodal"), f"models.{alias}.multimodal"),
+            vllm=None,
         )
 
     if default_model not in models:
         raise CalsConfigError(f"server.default_model references unknown alias {default_model!r}.")
     for alias, model in models.items():
+        if model.runner != "llama_server":
+            continue
+        assert model.speculative is not None
         draft_alias = model.speculative.model
         if draft_alias is not None:
             if draft_alias not in models:
@@ -477,9 +633,12 @@ def _resolve_relative_path(relative_file: str, description: str, roots: Iterable
 
 def resolve_model_path(config: CalsConfig, alias: str, roots: Iterable[Path] | None = None) -> Path:
     try:
-        relative_file = config.models[alias].file
+        model = config.models[alias]
     except KeyError as error:
         raise KeyError(f"Unknown CALS model alias {alias!r}.") from error
+    if model.runner != "llama_server" or model.file is None:
+        raise CalsConfigError(f"CALS model {alias!r} is not a llama_server GGUF model.")
+    relative_file = model.file
     return _resolve_relative_path(
         relative_file,
         f"CALS model {alias!r}",
@@ -495,10 +654,74 @@ def dflash_path_key(alias: str) -> str:
     return f"{alias}:dflash"
 
 
+def vllm_launcher_path_key(alias: str) -> str:
+    return f"{alias}:vllm_launcher"
+
+
+def vllm_dflash_path_key(alias: str) -> str:
+    return f"{alias}:vllm_dflash"
+
+
+def _resolve_profile_path(relative_path: str, description: str, root_path: Path, directory: bool) -> Path:
+    root = root_path.resolve()
+    candidate = (root / relative_path).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError as error:
+        raise CalsConfigError(f"{description} resolves outside vllm profile root {root}.") from error
+    if directory:
+        if not candidate.is_dir():
+            raise FileNotFoundError(f"Configured {description} is not an existing directory: {candidate}.")
+    elif not candidate.is_file():
+        raise FileNotFoundError(f"Configured {description} is not an existing file: {candidate}.")
+    return candidate
+
+
+def resolve_vllm_paths(config: CalsConfig, alias: str) -> dict[str, Path]:
+    try:
+        model = config.models[alias]
+    except KeyError as error:
+        raise KeyError(f"Unknown CALS model alias {alias!r}.") from error
+    if model.runner != "vllm" or model.vllm is None:
+        raise CalsConfigError(f"CALS model {alias!r} is not a vllm model.")
+    profile = model.vllm
+    profile_root = profile.profile_root.resolve()
+    if not profile_root.is_dir():
+        raise FileNotFoundError(f"Configured vllm profile root is not an existing directory: {profile_root}.")
+    model_root = profile.model_root.resolve()
+    if not model_root.is_dir():
+        raise FileNotFoundError(f"Configured vllm model root is not an existing directory: {model_root}.")
+    paths = {
+        alias: _resolve_profile_path(profile.model_dir, f"CALS vllm model {alias!r}", model_root, directory=True),
+        vllm_launcher_path_key(alias): _resolve_profile_path(
+            profile.launcher,
+            f"CALS vllm launcher for {alias!r}",
+            profile_root,
+            directory=False,
+        ),
+    }
+    if profile.dflash_dir is not None:
+        paths[vllm_dflash_path_key(alias)] = _resolve_profile_path(
+            profile.dflash_dir,
+            f"CALS vllm DFlash2 drafter for {alias!r}",
+            model_root,
+            directory=True,
+        )
+    return paths
+
+
 def resolve_model_paths(config: CalsConfig, roots: Iterable[Path] | None = None) -> dict[str, Path]:
     model_roots = list(roots) if roots is not None else get_text_encoder_roots()
-    paths = {alias: resolve_model_path(config, alias, model_roots) for alias in config.models}
+    paths = {
+        alias: resolve_model_path(config, alias, model_roots)
+        for alias, model in config.models.items()
+        if model.runner == "llama_server"
+    }
     for alias, model in config.models.items():
+        if model.runner != "llama_server":
+            continue
+        assert model.multimodal is not None
+        assert model.speculative is not None
         if model.multimodal.projector is not None:
             paths[projector_path_key(alias)] = _resolve_relative_path(
                 model.multimodal.projector,

@@ -23,6 +23,7 @@ _SAMPLING_FIELDS = {
     "repeat_penalty",
     "presence_penalty",
     "frequency_penalty",
+    "logit_bias",
     "seed",
     "stop",
 }
@@ -105,6 +106,15 @@ def _sampling(payload: dict[str, Any]) -> dict[str, Any]:
         seed = sampling["seed"]
         if isinstance(seed, bool) or not isinstance(seed, int):
             raise ValueError("Field 'seed' must be an integer or null.")
+    if "logit_bias" in sampling:
+        logit_bias = sampling["logit_bias"]
+        if not isinstance(logit_bias, dict):
+            raise ValueError("Field 'logit_bias' must be an object.")
+        for token, bias in logit_bias.items():
+            if not isinstance(token, str) or not token:
+                raise ValueError("Field 'logit_bias' token IDs must be non-empty strings.")
+            if isinstance(bias, bool) or not isinstance(bias, (int, float)) or not math.isfinite(bias):
+                raise ValueError("Field 'logit_bias' values must be finite numbers.")
     if "stop" in sampling:
         stop = sampling["stop"]
         if isinstance(stop, str):
@@ -179,7 +189,9 @@ def _validate_schema_repetitions(schema: dict[str, Any]) -> None:
                     _validate_schema_repetitions(item)
 
 
-def _validate_active_tools(tools: list[dict[str, Any]]) -> None:
+def validate_active_tool_limits(tools: list[dict[str, Any]] | None, runner: str) -> None:
+    if tools is None or runner != "llama_server":
+        return
     if len(tools) > MAX_ACTIVE_TOOLS:
         raise _tool_limit_error(f"contains more than {MAX_ACTIVE_TOOLS} active functions")
     schema_bytes = 0
@@ -254,8 +266,6 @@ def _tools(payload: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, str | 
             raise ValueError("Field 'tool_choice' must be a string or object.")
     if tool_choice == "none":
         return None, None
-    if tools is not None:
-        _validate_active_tools(tools)
     return tools, tool_choice
 
 
@@ -277,7 +287,7 @@ def parse_chat_request(payload: dict[str, Any]) -> ChatCompletionRequest:
     return ChatCompletionRequest(
         messages=normalized,
         model=_model(payload),
-        stream=bool(payload.get("stream", False)),
+        stream=bool(payload.get("stream", True)),
         sampling=_sampling(payload),
         tools=tools,
         tool_choice=tool_choice,
@@ -296,7 +306,7 @@ def parse_completion_request(payload: dict[str, Any]) -> CompletionRequest:
     return CompletionRequest(
         prompt=prompt,
         model=_model(payload),
-        stream=bool(payload.get("stream", False)),
+        stream=bool(payload.get("stream", True)),
         sampling=_sampling(payload),
     )
 

@@ -4,7 +4,16 @@ from pathlib import Path
 
 import pytest
 
-from cals.config import dflash_path_key, load_config, projector_path_key, resolve_model_path, resolve_model_paths
+from cals.config import (
+    dflash_path_key,
+    load_config,
+    projector_path_key,
+    resolve_model_path,
+    resolve_model_paths,
+    resolve_vllm_paths,
+    vllm_dflash_path_key,
+    vllm_launcher_path_key,
+)
 from cals.errors import CalsConfigError
 
 
@@ -241,4 +250,202 @@ def test_rejects_out_of_range_sampling_defaults(tmp_path: Path, field: str, valu
     )
 
     with pytest.raises(CalsConfigError, match=field):
+        load_config(path)
+
+
+def test_vllm_runner_uses_strict_generic_profile_and_delayed_resolution(tmp_path: Path) -> None:
+    profile_root = tmp_path / "qwen38-profile"
+    launcher = profile_root / "single-user" / "start_qwen.sh"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+    model_dir = profile_root / "models" / "prepared"
+    model_dir.mkdir(parents=True)
+    path = tmp_path / "cals.yaml"
+    path.write_text(
+        f"""
+version: 2
+server:
+  prefix: /cals
+  default_model: qwen38
+llama_server:
+  executable: C:\\llama-server.exe
+models:
+  qwen38:
+    runner: vllm
+    vllm:
+      profile: syv_qwen38_single
+      profile_root: {profile_root.as_posix()}
+      launcher: single-user/start_qwen.sh
+      model_dir: models/prepared
+      profile_revision: 8d09ec58eb8d7093b1b52591600e90df7f557b7c
+    sampling:
+      min_p: 0
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+    assert config.models["qwen38"].runner == "vllm"
+    assert config.models["qwen38"].vllm is not None
+    assert resolve_model_paths(config, [tmp_path / "text_encoders"]) == {}
+    assert resolve_vllm_paths(config, "qwen38") == {
+        "qwen38": model_dir.resolve(),
+        vllm_launcher_path_key("qwen38"): launcher.resolve(),
+    }
+
+
+def test_vllm_runner_allows_only_an_explicit_external_model_root(tmp_path: Path) -> None:
+    profile_root = tmp_path / "qwen38-profile"
+    launcher = profile_root / "single-user" / "start_qwen.sh"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+    model_root = tmp_path / "llama-models"
+    model_dir = model_root / "Qwen3.8-27B-W4A16-AutoRound-fast"
+    model_dir.mkdir(parents=True)
+    path = tmp_path / "cals.yaml"
+    path.write_text(
+        f"""
+version: 2
+server:
+  prefix: /cals
+  default_model: qwen38
+llama_server:
+  executable: C:\\llama-server.exe
+models:
+  qwen38:
+    runner: vllm
+    vllm:
+      profile: syv_qwen38_single
+      profile_root: {profile_root.as_posix()}
+      launcher: single-user/start_qwen.sh
+      model_root: {model_root.as_posix()}
+      model_dir: Qwen3.8-27B-W4A16-AutoRound-fast
+      profile_revision: 8d09ec58eb8d7093b1b52591600e90df7f557b7c
+    sampling:
+      min_p: 0
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+
+    assert resolve_vllm_paths(config, "qwen38") == {
+        "qwen38": model_dir.resolve(),
+        vllm_launcher_path_key("qwen38"): launcher.resolve(),
+    }
+
+
+def test_vllm_runner_resolves_explicit_dflash_beneath_model_root(tmp_path: Path) -> None:
+    profile_root = tmp_path / "qwen38-profile"
+    launcher = profile_root / "single-user" / "start_qwen.sh"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+    model_root = tmp_path / "llama-models"
+    model_dir = model_root / "Qwen3.8-27B-W4A16-AutoRound-fast"
+    dflash_dir = model_root / "Qwen3.8-27B-DFlash2-W4A16"
+    model_dir.mkdir(parents=True)
+    dflash_dir.mkdir()
+    path = tmp_path / "cals.yaml"
+    path.write_text(
+        f"""
+version: 2
+server:
+  prefix: /cals
+  default_model: qwen38
+llama_server:
+  executable: C:\\llama-server.exe
+models:
+  qwen38:
+    runner: vllm
+    vllm:
+      profile: syv_qwen38_single
+      profile_root: {profile_root.as_posix()}
+      launcher: single-user/start_qwen.sh
+      model_root: {model_root.as_posix()}
+      model_dir: Qwen3.8-27B-W4A16-AutoRound-fast
+      dflash_dir: Qwen3.8-27B-DFlash2-W4A16
+      profile_revision: 8d09ec58eb8d7093b1b52591600e90df7f557b7c
+      speculative_mode: dflash2
+    sampling:
+      min_p: 0
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+
+    assert resolve_vllm_paths(config, "qwen38") == {
+        "qwen38": model_dir.resolve(),
+        vllm_launcher_path_key("qwen38"): launcher.resolve(),
+        vllm_dflash_path_key("qwen38"): dflash_dir.resolve(),
+    }
+
+
+@pytest.mark.parametrize(
+    "model_body",
+    [
+        """runner: vllm
+    file: target.gguf
+    vllm:
+      profile: syv_qwen38_single
+      profile_root: /opt/qwen
+      launcher: single-user/start_qwen.sh
+      model_dir: models/prepared
+      profile_revision: 8d09ec58eb8d7093b1b52591600e90df7f557b7c""",
+        """runner: vllm
+    vllm:
+      profile: other
+      profile_root: /opt/qwen
+      launcher: ../start_qwen.sh
+      model_dir: models/prepared
+      profile_revision: invalid""",
+    ],
+)
+def test_vllm_runner_rejects_non_profile_fields_and_unsafe_config(tmp_path: Path, model_body: str) -> None:
+    path = tmp_path / "invalid-vllm.yaml"
+    path.write_text(
+        f"""
+version: 2
+server:
+  prefix: /cals
+  default_model: target
+llama_server:
+  executable: C:\\llama-server.exe
+models:
+  target:
+    {model_body}
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(CalsConfigError):
+        load_config(path)
+
+
+@pytest.mark.parametrize("sampling", ["", "    sampling:\n      min_p: 0.05\n"])
+def test_speculative_vllm_requires_zero_min_p_default(tmp_path: Path, sampling: str) -> None:
+    path = tmp_path / "invalid-vllm-min-p.yaml"
+    path.write_text(
+        f"""
+version: 2
+server:
+  prefix: /cals
+  default_model: qwen38
+llama_server:
+  executable: C:\\llama-server.exe
+models:
+  qwen38:
+    runner: vllm
+    vllm:
+      profile: syv_qwen38_single
+      profile_root: {tmp_path.as_posix()}
+      launcher: start_qwen.sh
+      model_dir: prepared
+      profile_revision: 8d09ec58eb8d7093b1b52591600e90df7f557b7c
+      speculative_mode: dflash2
+{sampling}""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(CalsConfigError, match="sampling.min_p must be 0"):
         load_config(path)

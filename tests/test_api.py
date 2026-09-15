@@ -20,8 +20,10 @@ from cals.api.protocol import (
 )
 from cals.api.routes import create_openai_app
 from cals.api.service import OpenAIService
+from cals.errors import CalsUnavailableError
 from cals.lifecycle import QueueTicket
-from helpers import make_config
+from cals.runtime import RuntimeStartup
+from helpers import make_config, make_vllm_config
 
 
 class FakeRuntime:
@@ -80,6 +82,9 @@ class FakeManager:
         self.unloaded = False
         self.cancelled = False
         self.reservations = 0
+        self.preflight_aliases: list[str] = []
+        self.preflight_error: Exception | None = None
+        self.startup_status: dict[str, Any] | None = None
 
     @property
     def active_alias(self) -> str | None:
@@ -95,6 +100,11 @@ class FakeManager:
     def reserve_generation(self) -> None:
         self.reservations += 1
         return None
+
+    def preflight(self, alias: str) -> None:
+        self.preflight_aliases.append(alias)
+        if self.preflight_error is not None:
+            raise self.preflight_error
 
     @staticmethod
     def cancel_reservation(ticket: Any | None) -> None:
@@ -126,6 +136,7 @@ def test_non_streaming_proxy_builds_validated_payload_and_normalizes_alias(tmp_p
     request = parse_chat_request(
         {
             "messages": [{"role": "user", "content": "hello"}],
+            "stream": False,
             "temperature": 0.2,
             "max_completion_tokens": 7,
             "tools": tools,
@@ -160,30 +171,82 @@ def test_non_streaming_proxy_builds_validated_payload_and_normalizes_alias(tmp_p
     }
 
 
-def test_sse_proxy_forwards_chunks_normalizes_alias_and_terminates_done(tmp_path: Path) -> None:
+def test_omitted_stream_uses_sse_for_chat_and_completions(tmp_path: Path) -> None:
     async def run() -> None:
         service, manager = make_service(tmp_path)
         client = TestClient(TestServer(create_openai_app(service)))
         await client.start_server()
         try:
-            response = await client.post("/cals/v1/completions", json={"prompt": "hello", "stream": True})
-            body = await response.text()
+            for endpoint, request, upstream_path in (
+                (
+                    "/cals/v1/chat/completions",
+                    {"messages": [{"role": "user", "content": "hello"}]},
+                    "/v1/chat/completions",
+                ),
+                (
+                    "/cals/v1/completions",
+                    {"prompt": "hello"},
+                    "/v1/completions",
+                ),
+            ):
+                response = await client.post(endpoint, json=request)
+                body = await response.text()
+
+                assert response.status == 200
+                assert response.content_type == "text/event-stream"
+                assert '"model": "target"' in body
+                assert body.count("data: ") == 3
+                assert body.endswith("data: [DONE]\n\n")
+                assert manager.runtime.calls[-1] == (
+                    upstream_path,
+                    {
+                        "model": "target",
+                        **({"messages": request["messages"]} if "messages" in request else {"prompt": request["prompt"]}),
+                        "stream": True,
+                        **service.config.models["target"].sampling.request_kwargs(),
+                    },
+                )
         finally:
             await client.close()
 
-        assert response.status == 200
-        assert '"model": "target"' in body
-        assert body.count("data: ") == 3
-        assert body.endswith("data: [DONE]\n\n")
-        assert manager.runtime.calls[-1] == (
-            "/v1/completions",
-            {
-                "model": "target",
-                "prompt": "hello",
-                "stream": True,
-                **service.config.models["target"].sampling.request_kwargs(),
-            },
-        )
+    asyncio.run(run())
+
+
+def test_explicit_false_uses_json_for_chat_and_completions(tmp_path: Path) -> None:
+    async def run() -> None:
+        service, manager = make_service(tmp_path)
+        client = TestClient(TestServer(create_openai_app(service)))
+        await client.start_server()
+        try:
+            for endpoint, request, upstream_path in (
+                (
+                    "/cals/v1/chat/completions",
+                    {"messages": [{"role": "user", "content": "hello"}], "stream": False},
+                    "/v1/chat/completions",
+                ),
+                (
+                    "/cals/v1/completions",
+                    {"prompt": "hello", "stream": False},
+                    "/v1/completions",
+                ),
+            ):
+                response = await client.post(endpoint, json=request)
+                body = await response.json()
+
+                assert response.status == 200
+                assert response.content_type == "application/json"
+                assert body["model"] == "target"
+                assert manager.runtime.calls[-1] == (
+                    upstream_path,
+                    {
+                        "model": "target",
+                        **({"messages": request["messages"]} if "messages" in request else {"prompt": request["prompt"]}),
+                        "stream": False,
+                        **service.config.models["target"].sampling.request_kwargs(),
+                    },
+                )
+        finally:
+            await client.close()
 
     asyncio.run(run())
 
@@ -229,7 +292,7 @@ def test_tool_choice_none_strips_tools_for_json_and_sse(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
-def test_active_tools_are_forwarded_and_admission_rejects_excessive_schemas(tmp_path: Path) -> None:
+def test_active_tools_are_forwarded_and_llama_admission_rejects_excessive_schemas(tmp_path: Path) -> None:
     async def run() -> None:
         service, manager = make_service(tmp_path)
         tool = {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}
@@ -270,6 +333,230 @@ def test_active_tools_are_forwarded_and_admission_rejects_excessive_schemas(tmp_
     asyncio.run(run())
 
 
+def test_unavailable_vllm_alias_fails_before_queue_admission(tmp_path: Path) -> None:
+    async def run() -> None:
+        config, paths = make_vllm_config(tmp_path)
+        manager = FakeManager()
+        manager.preflight_error = CalsUnavailableError("CALS vllm profile for 'qwen38' requires vLLM 0.28.x.")
+        service = OpenAIService(config, paths, manager)
+        client = TestClient(TestServer(create_openai_app(service)))
+        await client.start_server()
+        try:
+            response = await client.post(
+                "/cals/v1/chat/completions",
+                json={"model": "qwen38", "messages": [{"role": "user", "content": "hello"}]},
+            )
+            body = await response.json()
+        finally:
+            await client.close()
+
+        assert response.status == 503
+        assert body["error"]["code"] == "service_unavailable"
+        assert manager.reservations == 0
+        assert service.health()["status"] == "ok"
+
+    asyncio.run(run())
+
+
+def test_vllm_model_with_disabled_tools_rejects_before_queue_admission(tmp_path: Path) -> None:
+    async def run() -> None:
+        config, paths = make_vllm_config(tmp_path, tools=False)
+        manager = FakeManager()
+        service = OpenAIService(config, paths, manager)
+        client = TestClient(TestServer(create_openai_app(service)))
+        await client.start_server()
+        try:
+            response = await client.post(
+                "/cals/v1/chat/completions",
+                json={
+                    "model": "qwen38",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
+                },
+            )
+            body = await response.json()
+        finally:
+            await client.close()
+
+        assert response.status == 400
+        assert "tools disabled" in body["error"]["message"]
+        assert manager.reservations == 0
+        assert manager.preflight_aliases == []
+
+    asyncio.run(run())
+
+
+def test_vllm_forwards_active_catalogs_beyond_llama_grammar_limits(tmp_path: Path) -> None:
+    async def run() -> None:
+        config, paths = make_vllm_config(tmp_path)
+        manager = FakeManager()
+        service = OpenAIService(config, paths, manager)
+        schema: dict[str, Any] = {
+            "type": "array",
+            "description": "x" * MAX_TOOL_SCHEMA_BYTES,
+            "maxItems": 17,
+            "items": {
+                "type": "object",
+                "properties": {
+                    f"field_{index}": {"type": "string"}
+                    for index in range(33)
+                },
+                "allOf": [{"type": "object"} for _ in range(33)],
+            },
+        }
+        nested: dict[str, Any] = {"type": "string"}
+        for index in range(MAX_TOOL_SCHEMA_DEPTH + 1):
+            nested = {"type": "object", "properties": {f"level_{index}": nested}}
+        schema["items"]["properties"]["nested"] = nested
+        tools = [
+            {
+                "type": "function",
+                "function": {"name": f"tool_{index}", "parameters": schema},
+            }
+            for index in range(MAX_ACTIVE_TOOLS + 1)
+        ]
+        client = TestClient(TestServer(create_openai_app(service)))
+        await client.start_server()
+        try:
+            response = await client.post(
+                "/cals/v1/chat/completions",
+                json={
+                    "model": "qwen38",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": False,
+                    "tools": tools,
+                    "tool_choice": "auto",
+                },
+            )
+            body = await response.json()
+        finally:
+            await client.close()
+
+        assert response.status == 200
+        assert body["model"] == "qwen38"
+        assert manager.preflight_aliases == ["qwen38", "qwen38"]
+        assert manager.runtime.calls[-1][1]["tools"] == tools
+        assert manager.runtime.calls[-1][1]["tool_choice"] == "auto"
+
+    asyncio.run(run())
+
+
+def test_speculative_vllm_omits_inert_sampling_and_rejects_unsupported_values_before_queue(
+    tmp_path: Path,
+) -> None:
+    async def run() -> None:
+        config, paths = make_vllm_config(tmp_path)
+        manager = FakeManager()
+        service = OpenAIService(config, paths, manager)
+        client = TestClient(TestServer(create_openai_app(service)))
+        await client.start_server()
+        try:
+            default = await client.post(
+                "/cals/v1/chat/completions",
+                json={
+                    "model": "qwen38",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": False,
+                },
+            )
+            assert default.status == 200
+            assert "min_p" not in manager.runtime.calls[-1][1]
+            assert "logit_bias" not in manager.runtime.calls[-1][1]
+
+            inert = await client.post(
+                "/cals/v1/chat/completions",
+                json={
+                    "model": "qwen38",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": False,
+                    "min_p": 0,
+                    "logit_bias": {},
+                },
+            )
+            assert inert.status == 200
+            assert "min_p" not in manager.runtime.calls[-1][1]
+            assert "logit_bias" not in manager.runtime.calls[-1][1]
+
+            stream = service.stream_chat_completion(
+                parse_chat_request(
+                    {
+                        "model": "qwen38",
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "stream": True,
+                        "min_p": 0,
+                        "logit_bias": {},
+                    }
+                )
+            )
+            assert [chunk async for chunk in stream]
+            assert "min_p" not in manager.runtime.calls[-1][1]
+            assert "logit_bias" not in manager.runtime.calls[-1][1]
+
+            reservations = manager.reservations
+            preflights = list(manager.preflight_aliases)
+            min_p = await client.post(
+                "/cals/v1/chat/completions",
+                json={
+                    "model": "qwen38",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "min_p": 0.1,
+                },
+            )
+            min_p_body = await min_p.json()
+            logit_bias = await client.post(
+                "/cals/v1/chat/completions",
+                json={
+                    "model": "qwen38",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "logit_bias": {"42": 1},
+                },
+            )
+            logit_bias_body = await logit_bias.json()
+        finally:
+            await client.close()
+
+        assert min_p.status == 400
+        assert "min_p" in min_p_body["error"]["message"]
+        assert "speculative decoding" in min_p_body["error"]["message"]
+        assert logit_bias.status == 400
+        assert "logit_bias" in logit_bias_body["error"]["message"]
+        assert manager.reservations == reservations
+        assert manager.preflight_aliases == preflights
+
+    asyncio.run(run())
+
+
+def test_non_speculative_vllm_forwards_logit_bias_while_llama_behavior_is_unchanged(tmp_path: Path) -> None:
+    config, paths = make_vllm_config(tmp_path, speculative_mode="off", min_p=0.05)
+    manager = FakeManager()
+    service = OpenAIService(config, paths, manager)
+    request = parse_chat_request(
+        {
+            "model": "qwen38",
+            "messages": [{"role": "user", "content": "hello"}],
+            "min_p": 0.2,
+            "logit_bias": {"42": 1},
+        }
+    )
+    service.run_chat_completion(request)
+
+    assert manager.runtime.calls[-1][1]["min_p"] == 0.2
+    assert manager.runtime.calls[-1][1]["logit_bias"] == {"42": 1}
+
+    llama_service, llama_manager = make_service(tmp_path)
+    llama_request = parse_chat_request(
+        {
+            "messages": [{"role": "user", "content": "hello"}],
+            "min_p": 0.2,
+            "logit_bias": {"42": 1},
+        }
+    )
+    llama_service.run_chat_completion(llama_request)
+
+    assert llama_manager.runtime.calls[-1][1]["min_p"] == 0.2
+    assert "logit_bias" not in llama_manager.runtime.calls[-1][1]
+
+
 @pytest.mark.parametrize(
     "schema",
     [
@@ -285,15 +572,23 @@ def test_active_tools_are_forwarded_and_admission_rejects_excessive_schemas(tmp_
     ],
     ids=("string", "nesting", "schemas"),
 )
-def test_active_tool_schema_limits(schema: dict[str, Any]) -> None:
+def test_llama_active_tool_schema_limits_apply_before_manager_preflight(
+    tmp_path: Path,
+    schema: dict[str, Any],
+) -> None:
+    service, manager = make_service(tmp_path)
+    request = parse_chat_request(
+        {
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"type": "function", "function": {"name": "lookup", "parameters": schema}}],
+            "tool_choice": "auto",
+        }
+    )
+
     with pytest.raises(ValueError, match="tools"):
-        parse_chat_request(
-            {
-                "messages": [{"role": "user", "content": "hello"}],
-                "tools": [{"type": "function", "function": {"name": "lookup", "parameters": schema}}],
-                "tool_choice": "auto",
-            }
-        )
+        service.preflight_alias("target", request.tools)
+
+    assert manager.preflight_aliases == []
 
 
 def test_stream_cancellation_closes_active_upstream_connection(tmp_path: Path) -> None:
@@ -351,3 +646,18 @@ def test_http_routes_expose_only_aliases_cors_and_unhealthy_diagnostics(
     caplog.set_level(logging.ERROR, logger="cals.api.routes")
     asyncio.run(run())
     assert "CALS health check failed: unsupported --spec-type draft-dflash" in caplog.text
+
+
+def test_health_reports_selected_runner_startup_without_claiming_readiness(tmp_path: Path) -> None:
+    service, manager = make_service(tmp_path)
+    startup = RuntimeStartup("target", "llama_server")
+    startup.note_output("Loading model", "loading_model")
+    manager.startup_status = startup.snapshot()
+
+    health = service.health()
+
+    assert health["status"] == "starting"
+    assert health["loaded_model"] is None
+    assert health["startup"]["alias"] == "target"
+    assert health["startup"]["runner"] == "llama_server"
+    assert health["startup"]["phase"] == "loading_model"

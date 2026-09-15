@@ -76,3 +76,31 @@ models:
       verbose: false
     speculative:
       mode: off
+
+# Optional Linux/WSL2 vLLM profile. CALS does not install, modify, or download
+# the profile, its patched environment, OCI image, or Qwen/DFlash2 artifacts.
+# Keep the existing llama_server configuration above unchanged.
+#
+#  qwen38-27b:
+#    runner: vllm
+#    vllm:
+#      profile: syv_qwen38_single
+#      profile_root: /opt/qwen38-27b-rtx3090
+#      launcher: single-user/start_qwen.sh
+#      model_root: /workspace/storage-tmp/llama-models
+#      model_dir: Qwen3.8-27B-W4A16-AutoRound-fast
+#      dflash_dir: Qwen3.8-27B-DFlash2-W4A16
+#      profile_revision: 8d09ec58eb8d7093b1b52591600e90df7f557b7c
+#      speculative_mode: dflash2
+#      context_profile: fast
+#      prefix_cache: true
+#      tools: true
+#      vision: false
+#      gpu_memory_utilization: 0.93
+#      max_sequences: 8
+#      resident_bytes: 25769803776
+#      startup_timeout: 900
+#      shutdown_timeout: 60
+#    sampling:
+#      min_p: 0
+#      max_tokens: 2048

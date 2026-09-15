@@ -135,7 +135,7 @@ def make_manager(
     model_management = FakeModelManagement()
     runtimes: list[FakeRuntime] = []
 
-    def factory(config: Any, alias: str, paths: Any) -> FakeRuntime:
+    def factory(config: Any, alias: str, paths: Any, startup: Any) -> FakeRuntime:
         runtime = FakeRuntime(alias, sum(path.stat().st_size for path in paths.values()))
         runtimes.append(runtime)
         return runtime

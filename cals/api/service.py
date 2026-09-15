@@ -11,7 +11,7 @@ from tqdm import tqdm
 from ..config import CalsConfig
 from ..errors import CalsUnavailableError
 from ..lifecycle import QueueTicket
-from .protocol import ChatCompletionRequest, CompletionRequest
+from .protocol import ChatCompletionRequest, CompletionRequest, validate_active_tool_limits
 
 
 logger = logging.getLogger("cals.api.service")
@@ -87,11 +87,39 @@ class OpenAIService:
             raise KeyError(f"Unknown CALS model alias {resolved!r}.")
         return resolved
 
+    def preflight_alias(
+        self,
+        alias: str,
+        tools: list[dict[str, Any]] | None = None,
+        sampling: Mapping[str, Any] | None = None,
+    ) -> None:
+        assert self.config is not None
+        model = self.config.models[alias]
+        validate_active_tool_limits(tools, model.runner)
+        if tools is not None and model.runner == "vllm" and model.vllm is not None and not model.vllm.tools:
+            raise ValueError(f"CALS vllm model {alias!r} has tools disabled in cals.yaml.")
+        self._sampling(alias, sampling or {})
+        self.manager.preflight(alias)
+
     def health(self) -> dict[str, Any]:
         if not self.healthy:
             return {
                 "status": "unhealthy",
                 "error": str(self.startup_error or "CALS did not initialize."),
+            }
+        startup = self.manager.startup_status
+        if startup is not None:
+            if startup["phase"] == "failed":
+                return {
+                    "status": "unhealthy",
+                    "error": startup["error"] or "CALS runner startup failed.",
+                    "startup": startup,
+                }
+            return {
+                "status": "starting",
+                "default_model": self.config.server.default_model,
+                "loaded_model": None,
+                "startup": startup,
             }
         return {
             "status": "ok",
@@ -107,7 +135,7 @@ class OpenAIService:
             {
                 "id": alias,
                 "object": "model",
-                "created": int(self.paths[alias].stat().st_mtime),
+                "created": int(self.paths[alias].stat().st_mtime) if alias in self.paths else int(self.config.path.stat().st_mtime),
                 "owned_by": "cals",
                 "root": alias,
                 "parent": None,
@@ -124,8 +152,28 @@ class OpenAIService:
 
     def _sampling(self, alias: str, overrides: Mapping[str, Any]) -> dict[str, Any]:
         assert self.config is not None
-        kwargs = self.config.models[alias].sampling.request_kwargs()
+        model = self.config.models[alias]
+        kwargs = model.sampling.request_kwargs()
         kwargs.update(overrides)
+        if model.runner != "vllm":
+            kwargs.pop("logit_bias", None)
+            return kwargs
+        assert model.vllm is not None
+        if model.vllm.speculative_mode == "off":
+            return kwargs
+        unsupported = []
+        if kwargs["min_p"] != 0:
+            unsupported.append("'min_p'")
+        if kwargs.get("logit_bias"):
+            unsupported.append("'logit_bias'")
+        if unsupported:
+            raise ValueError(
+                f"Field{'' if len(unsupported) == 1 else 's'} {' and '.join(unsupported)} "
+                "is unsupported by vLLM speculative decoding. Set vllm.speculative_mode to off "
+                "in cals.yaml to use it."
+            )
+        kwargs.pop("min_p", None)
+        kwargs.pop("logit_bias", None)
         return kwargs
 
     @staticmethod
@@ -176,6 +224,7 @@ class OpenAIService:
     ) -> dict[str, Any]:
         self.require_ready()
         alias = self.resolve_alias(request.model)
+        self.preflight_alias(alias, request.tools, request.sampling)
         sampling = self._sampling(alias, request.sampling)
         payload = self._chat_payload(request, alias, sampling, stream=False)
         with self.manager.inference(alias, queue_ticket=queue_ticket) as (runtime, _):
@@ -192,6 +241,7 @@ class OpenAIService:
     ) -> dict[str, Any]:
         self.require_ready()
         alias = self.resolve_alias(request.model)
+        self.preflight_alias(alias, sampling=request.sampling)
         sampling = self._sampling(alias, request.sampling)
         payload = self._completion_payload(request, alias, sampling, stream=False)
         with self.manager.inference(alias, queue_ticket=queue_ticket) as (runtime, _):
@@ -256,6 +306,7 @@ class OpenAIService:
         queue_ticket: QueueTicket | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         alias = self.resolve_alias(request.model)
+        self.preflight_alias(alias, request.tools, request.sampling)
         sampling = self._sampling(alias, request.sampling)
         payload = self._chat_payload(request, alias, sampling, stream=True)
         return self._stream(alias, lambda runtime: runtime.stream("/v1/chat/completions", payload), sampling["max_tokens"], queue_ticket)
@@ -266,6 +317,7 @@ class OpenAIService:
         queue_ticket: QueueTicket | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         alias = self.resolve_alias(request.model)
+        self.preflight_alias(alias, sampling=request.sampling)
         sampling = self._sampling(alias, request.sampling)
         payload = self._completion_payload(request, alias, sampling, stream=True)
         return self._stream(alias, lambda runtime: runtime.stream("/v1/completions", payload), sampling["max_tokens"], queue_ticket)

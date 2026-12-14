@@ -14,6 +14,7 @@ from ..config import CalsConfig
 from ..errors import CalsUnavailableError
 from ..lifecycle import QueueTicket
 from ..runtime import LlamaRuntime
+from .metrics import MetricsRegistry
 from .native_tools import (
     native_tool_messages,
     transform_native_tool_response,
@@ -76,6 +77,7 @@ class OpenAIService:
         self.paths = dict(paths or {})
         self.manager = manager
         self.startup_error = startup_error
+        self.metrics = MetricsRegistry()
 
     @property
     def healthy(self) -> bool:
@@ -140,6 +142,16 @@ class OpenAIService:
             "loaded_model": self.manager.active_alias,
         }
 
+    def render_metrics(self) -> str:
+        loaded_model: str | None = None
+        default_model: str | None = None
+        if self.healthy:
+            if self.manager.startup_status is None:
+                loaded_model = self.manager.active_alias
+            if self.config is not None:
+                default_model = self.config.server.default_model
+        return self.metrics.render(loaded_model=loaded_model, default_model=default_model)
+
     def list_models(self) -> list[dict[str, Any]]:
         if self.config is None:
             self.require_ready()
@@ -186,6 +198,23 @@ class OpenAIService:
         normalized = dict(response)
         normalized["model"] = alias
         return normalized
+
+    def _observe_usage(self, endpoint: str, alias: str, response: Mapping[str, Any]) -> None:
+        usage = response.get("usage")
+        if not isinstance(usage, Mapping):
+            return
+        for kind, key in (("prompt", "prompt_tokens"), ("completion", "completion_tokens")):
+            value = usage.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                self.metrics.observe_tokens(endpoint=endpoint, model=alias, kind=kind, count=value)
+        timings = response.get("timings")
+        if isinstance(timings, Mapping):
+            prompt_ms = timings.get("prompt_ms")
+            predicted_ms = timings.get("predicted_ms")
+            if isinstance(prompt_ms, (int, float)) and prompt_ms > 0:
+                self.metrics.observe_timing(endpoint=endpoint, model=alias, phase="prompt", seconds=prompt_ms / 1000)
+            if isinstance(predicted_ms, (int, float)) and predicted_ms > 0:
+                self.metrics.observe_timing(endpoint=endpoint, model=alias, phase="generation", seconds=predicted_ms / 1000)
 
     def _chat_payload(
         self,
@@ -269,6 +298,7 @@ class OpenAIService:
                     else runtime.complete("/v1/chat/completions", payload)
                 )
                 response = self._normalize_response(raw_response, alias)
+                self._observe_usage("chat_completions", alias, response)
                 native_tool_definitions = self._native_tool_definitions(alias, request)
                 return (
                     transform_native_tool_response(response, *native_tool_definitions)
@@ -296,7 +326,9 @@ class OpenAIService:
                     if isinstance(runtime, LlamaRuntime)
                     else runtime.complete("/v1/completions", payload)
                 )
-                return self._normalize_response(raw_response, alias)
+                response = self._normalize_response(raw_response, alias)
+                self._observe_usage("completions", alias, response)
+                return response
             finally:
                 progress.close()
 

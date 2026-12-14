@@ -294,6 +294,41 @@ To release GPU memory before running another tool outside ComfyUI:
 curl -s -X POST http://127.0.0.1:8188/cals/models/free
 ```
 
+## Metrics
+
+`GET /cals/metrics` returns Prometheus text-format metrics for scraping by
+Prometheus, Grafana Agent, or similar collectors.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `cals_uptime_seconds` | gauge | | Process uptime since CALS initialized |
+| `cals_model_loaded` | gauge | `alias` | 1 when the alias is the loaded runner, else 0 |
+| `cals_requests_total` | counter | `endpoint`, `model`, `status` | HTTP requests by endpoint, alias, and status |
+| `cals_request_seconds_request` | summary | `endpoint`, `model` | Request duration quantiles (0.5, 0.9, 0.99) |
+| `cals_tokens_total` | counter | `endpoint`, `model`, `kind` | Prompt and completion tokens from upstream `usage` |
+| `cals_request_timing_seconds` | summary | `endpoint`, `model`, `phase` | Prompt and generation phase durations from upstream `timings` |
+| `cals_failures_total` | counter | `endpoint`, `model`, `error_type` | Exceptions raised while handling chat/completions |
+
+Scrape example:
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: cals
+    static_configs:
+      - targets: ['127.0.0.1:8188']
+    metrics_path: /cals/metrics
+```
+
+Example queries:
+
+```promql
+rate(cals_requests_total[5m])
+histogram_quantile(0.9, rate(cals_request_seconds_request[5m]))
+rate(cals_tokens_total{kind="completion"}[5m])
+cals_model_loaded
+```
+
 ## Queueing and lifecycle
 
 - CALS requests enter ComfyUI's `PromptQueue` alongside workflows.

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 from typing import Any, AsyncIterator
 
 from aiohttp import web
@@ -63,10 +64,27 @@ class OpenAIRoutes:
         return web.Response(status=204, headers=_cors_headers())
 
     async def health_handler(self, request: web.Request) -> web.Response:
+        started = time.monotonic()
         health = self.service.health()
+        self.service.metrics.observe_request(
+            endpoint="health",
+            model="-",
+            status=health["status"],
+            duration_seconds=time.monotonic() - started,
+        )
         if health["status"] != "ok":
             logger.error("CALS health check failed: %s", health.get("error", "unknown error"))
         return _json_response(health, status=200 if health["status"] == "ok" else 503)
+
+    async def metrics_handler(self, request: web.Request) -> web.Response:
+        body = self.service.render_metrics()
+        return web.Response(
+            text=body,
+            headers={
+                "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
+                **_cors_headers(),
+            },
+        )
 
     async def models_handler(self, request: web.Request) -> web.Response:
         try:
@@ -140,6 +158,9 @@ class OpenAIRoutes:
 
     async def chat_completions_handler(self, request: web.Request) -> web.StreamResponse:
         queue_ticket = None
+        alias = "-"
+        endpoint = "chat_completions"
+        started = time.monotonic()
         try:
             parsed = parse_chat_request(await self._body(request))
             self.service.require_ready()
@@ -147,16 +168,34 @@ class OpenAIRoutes:
             self.service.preflight_alias(alias, parsed.tools, parsed.sampling)
             queue_ticket = self.service.reserve_generation(alias)
             if parsed.stream:
-                return await self._sse(request, self.service.stream_chat_completion(parsed, queue_ticket))
-            return _json_response(
-                await asyncio.to_thread(self.service.run_chat_completion, parsed, queue_ticket)
+                response = await self._sse(request, self.service.stream_chat_completion(parsed, queue_ticket))
+            else:
+                response = _json_response(
+                    await asyncio.to_thread(self.service.run_chat_completion, parsed, queue_ticket)
+                )
+            self.service.metrics.observe_request(
+                endpoint=endpoint,
+                model=alias,
+                status="ok" if response.status == 200 else "error",
+                duration_seconds=time.monotonic() - started,
             )
+            return response
         except Exception as error:
             self.service.cancel_reservation(queue_ticket)
+            self.service.metrics.observe_request(
+                endpoint=endpoint,
+                model=alias,
+                status="error",
+                duration_seconds=time.monotonic() - started,
+            )
+            self.service.metrics.observe_failure(endpoint=endpoint, model=alias, error_type=type(error).__name__)
             return _error_response(error)
 
     async def completions_handler(self, request: web.Request) -> web.StreamResponse:
         queue_ticket = None
+        alias = "-"
+        endpoint = "completions"
+        started = time.monotonic()
         try:
             parsed = parse_completion_request(await self._body(request))
             self.service.require_ready()
@@ -164,12 +203,27 @@ class OpenAIRoutes:
             self.service.preflight_alias(alias, sampling=parsed.sampling, for_completions=True)
             queue_ticket = self.service.reserve_generation(alias)
             if parsed.stream:
-                return await self._sse(request, self.service.stream_text_completion(parsed, queue_ticket))
-            return _json_response(
-                await asyncio.to_thread(self.service.run_text_completion, parsed, queue_ticket)
+                response = await self._sse(request, self.service.stream_text_completion(parsed, queue_ticket))
+            else:
+                response = _json_response(
+                    await asyncio.to_thread(self.service.run_text_completion, parsed, queue_ticket)
+                )
+            self.service.metrics.observe_request(
+                endpoint=endpoint,
+                model=alias,
+                status="ok" if response.status == 200 else "error",
+                duration_seconds=time.monotonic() - started,
             )
+            return response
         except Exception as error:
             self.service.cancel_reservation(queue_ticket)
+            self.service.metrics.observe_request(
+                endpoint=endpoint,
+                model=alias,
+                status="error",
+                duration_seconds=time.monotonic() - started,
+            )
+            self.service.metrics.observe_failure(endpoint=endpoint, model=alias, error_type=type(error).__name__)
             return _error_response(error)
 
 
@@ -182,6 +236,8 @@ def register_openai_routes(
     endpoints: list[tuple[str, str, Any]] = [
         ("GET", f"{prefix}/health", handler.health_handler),
         ("GET", f"{prefix}/v1/health", handler.health_handler),
+        ("GET", f"{prefix}/metrics", handler.metrics_handler),
+        ("GET", f"{prefix}/v1/metrics", handler.metrics_handler),
         ("GET", f"{prefix}/models", handler.models_handler),
         ("GET", f"{prefix}/v1/models", handler.models_handler),
         ("GET", f"{prefix}/models/{{model_id}}", handler.model_retrieve_handler),

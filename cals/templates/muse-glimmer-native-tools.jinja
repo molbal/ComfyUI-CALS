@@ -1,0 +1,34 @@
+{%- macro render_content(content) -%}
+{%- if content is string -%}{{- content -}}
+{%- elif content is not none -%}
+{%- for part in content -%}
+{%- if part['type'] == 'text' -%}{{- part['text'] -}}
+{%- elif part['type'] == 'image' -%}{{- '<|patch|>' -}}
+{%- elif part['type'] == 'video' -%}{{- '<|video|>' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
+{{- bos_token -}}
+{%- set ns = namespace(has_system=false) -%}
+{%- for message in messages -%}
+{%- if message['role'] == 'system' -%}{%- set ns.has_system = true -%}{%- endif -%}
+{%- endfor -%}
+{%- if not ns.has_system -%}
+<|start|>system<|message|>You are a helpful assistant.
+Reasoning strength: high.
+
+# Valid recipients: "self", "user".<|eot|>
+{%- endif -%}
+{%- for message in messages %}
+{%- if message['role'] == 'system' or message['role'] == 'developer' -%}
+<|start|>system<|message|>{{ render_content(message['content']) }}<|eot|>
+{%- elif message['role'] == 'user' -%}
+<|start|>user<|message|>{{ render_content(message['content']) }}<|eot|>
+{%- elif message['role'] == 'assistant' -%}
+<|start|>assistant to=user<|message|>{{ render_content(message['content']) }}<|eot|>
+{%- elif message['role'] == 'tool' -%}
+<|start|>user<|message|><tool_output>{{ render_content(message['content']) }}</tool_output><|eot|>
+{%- endif -%}
+{%- endfor %}
+{%- if add_generation_prompt -%}<|start|>assistant{% endif -%}

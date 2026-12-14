@@ -1,331 +1,313 @@
 # ComfyUI-CALS
 
-ComfyUI-CALS is an API-only startup plugin. It keeps a strict CALS OpenAI API
-inside ComfyUI while a configured external runner owns model loading, CUDA, chat
-templates, tool calls, and generation. The default runner is stock
-`llama-server`; an optional Linux/WSL2 `vllm` runner supports the external
-`syv_qwen38_single` profile. It does not install workflow nodes or modify
-ComfyUI core.
+ComfyUI-CALS provides an OpenAI-compatible HTTP API inside ComfyUI. An external
+`llama-server` or `rustingstrata` process loads GGUF models and runs generation.
+Requests enter ComfyUI's `PromptQueue`, unload ComfyUI models before starting an
+LLM, and stop the runner process when a ComfyUI workflow starts or `/free` is
+called. It installs no workflow nodes.
 
-## Install
+## Setup
 
-Build or install a stock CUDA-enabled llama.cpp with `llama-server`. CALS has no
-Python runtime dependency and never downloads models or executables.
-
-Set `llama_server.executable` in `custom_nodes\ComfyUI-CALS\cals.yaml` to the
-absolute path of that exact executable. On Linux:
-
-```yaml
-llama_server:
-  executable: /workspace/llama.cpp/build/bin/llama-server
-  startup_timeout: 300
-  shutdown_timeout: 30
-```
-
-On Windows:
-
-```yaml
-llama_server:
-  executable: 'D:\llama.cpp\build\bin\llama-server.exe'
-```
-
-The selected server must support `--model`, `--parallel`,
-`--no-cont-batching`, `--cache-prompt`, `--jinja`, and `--api-key`. CALS probes
-the executable at startup and leaves its endpoints unhealthy with a precise
-diagnostic if it is missing or incompatible. A configured model requiring
-multimodal input, ordinary draft decoding, prompt lookup, or DFlash also
-requires the matching stock server flags.
-
-For Muse Glimmer with native DFlash, llama.cpp build **10358**
-(`030ebb558`) is a verified baseline. Muse support requires the
-`62bf73d25` / b10349 lineage or later. CALS uses actual help-capability probing
-instead of trusting a version number alone.
-
-## Configuration
-
-CALS reads strict `cals.yaml` once during startup. Set `CALS_CONFIG` to an
-absolute alternative YAML path before starting ComfyUI. Schema version 2 rejects
-unknown keys, invalid types, unsafe paths, and unsupported server capability.
+Install `llama-server` (from llama.cpp) and/or `rustingstrata` (from
+RustingStrata), then set their paths in `cals.yaml` (or set `CALS_CONFIG` to
+another YAML path before starting ComfyUI):
 
 ```yaml
 version: 2
+allow_external_models: true
+
 server:
   prefix: /cals
-  default_model: muse-glimmer
+  default_model: qwen4-35b-a3b
 
 llama_server:
   executable: /workspace/llama.cpp/build/bin/llama-server
   startup_timeout: 300
   shutdown_timeout: 30
 
-models:
-  muse-glimmer:
-    file: muse-glimmer-30B-kquant-17gb.gguf
-    chat_format: null
-    multimodal:
-      projector: mmproj-kquant.gguf
-      use_gpu: true
-    runtime:
-      n_ctx: 8192
-      n_gpu_layers: -1
-      main_gpu: 0
-      n_batch: 1024
-      n_ubatch: 512
-      flash_attn: true
-      offload_kqv: true
-      use_mmap: true
-      use_mlock: false
-      type_k: null
-      type_v: null
-      verbose: false
-    speculative:
-      mode: draft_dflash
-      file: dflash-kquant.gguf
-      num_pred_tokens: 8
-      min_pred_tokens: 0
-      min_probability: 0.0
-      n_gpu_layers: -1
-      device: null
-      type_k: null
-      type_v: null
-    sampling:
-      temperature: 0.7
-      top_p: 0.95
-      top_k: 40
-      min_p: 0.05
-      typical_p: 1.0
-      repeat_penalty: 1.05
-      repeat_last_n: 64
-      presence_penalty: 0.0
-      frequency_penalty: 0.0
-      seed: null
-      max_tokens: 2048
-      stop: []
+rusting_strata:
+  executable: /workspace/RustingStrata/target/release/rustingstrata
+  startup_timeout: 300
+  shutdown_timeout: 30
+  vram_margin_mib: 512
 ```
 
-Model aliases are the complete API whitelist. `file`, projector, ordinary draft,
-and DFlash sidecar values must be exact relative `.gguf` paths beneath a
-configured ComfyUI `text_encoders` root. CALS rejects absolute paths, traversal,
-symlink escapes, partial matches, and model scans. Register external model
-directories through ComfyUI's normal `extra_model_paths.yaml`.
+If any profile sets `runtime.numa_node`, `numactl` must be in `PATH`.
 
-`runtime`, `chat_format`, projector, GPU, KV, and speculative settings are
-load-time YAML settings only. `sampling` supplies request defaults; OpenAI
-requests may override `temperature`, `top_p`, `top_k`, `min_p`, `typical_p`,
-`repeat_penalty`/`repetition_penalty`, presence/frequency penalties, `seed`,
-`stop`, and `max_tokens`/`max_completion_tokens`. `repeat_last_n` remains
-YAML-only and is forwarded to the managed server.
+At startup, CALS probes `--version` and `--help` (or `serve --help` for
+`rustingstrata`) for the flags used by the configured profiles. If a binary or
+required flag is missing, `/cals/health` reports `unhealthy` with the error.
 
-Chat completions and completions stream as SSE by default when `stream` is
-omitted. Send `"stream": false` to receive the normal non-streaming JSON
-response.
+## Model paths
 
-`speculative.mode` supports:
+- When `allow_external_models` is `false` (the default), model, projector, PLE,
+  and speculative sidecar paths must stay inside ComfyUI's `text_encoders`
+  directories.
+- When `allow_external_models` is `true`, paths may be absolute or outside
+  `text_encoders` (relative paths still resolve from `text_encoders`).
+- Primary models, projectors, and draft sidecars must be `.gguf` files (sharded
+  `*-00001-of-NNNNN.gguf` files are supported). `ple` accepts `.gguf` or
+  `.gguf_file`.
 
-- `off`
-- `prompt_lookup`, mapped to stock `ngram-simple`
-- `draft_model`, whose `model` is another configured alias
-- `draft_dflash`, whose `file` is an exact DFlash GGUF sidecar
+## Use cases and profile examples
 
-DFlash failure is fatal. CALS never silently falls back to non-speculative
-generation.
+### Single-user coding and chat (`rusting_strata`)
 
-### Optional vLLM profile
-
-`runner: vllm` is optional and does not affect existing `llama_server` models.
-The first supported profile is exactly `vllm.profile: syv_qwen38_single`, for
-the external [`syv-ai/qwen38-27b-rtx3090`](https://github.com/syv-ai/qwen38-27b-rtx3090)
-single-user setup at commit
-`8d09ec58eb8d7093b1b52591600e90df7f557b7c`.
-
-Install, prepare, and verify that profile separately on native Linux or WSL2.
-It uses an isolated vLLM 0.28.x / Torch 2.13 / CUDA 13 environment with its
-own patch set. The pinned upstream profile supports Python 3.12 and Python
-3.14. CALS does not install it, pull its OCI image, invoke Docker Compose,
-download its Qwen weights, create its DFlash2 sidecar, or modify its files.
-The target and optional DFlash2 artifacts remain separate user-provided
-downloads. Do not install this vLLM stack into ComfyUI's Python environment.
-
-The profile targets a dedicated 24 GiB RTX 3090 with a CUDA 13-capable NVIDIA
-driver (580 or later). CALS evicts Comfy-managed models before startup, but no
-other GPU workload may remain. Windows-native vLLM is unsupported. On WSL2,
-the profile requires `VLLM_WSL2_ENABLE_PIN_MEMORY=1`; CALS sets it for the
-managed child.
-
-Add an alias such as this after the external profile is fully prepared. Keep
-the existing `llama_server` block and models unchanged:
+For 24 GiB GPUs with host-RAM MoE and engram offloading, CPU vision projector,
+and embedded MTP speculative decoding:
 
 ```yaml
 models:
-  qwen38-27b:
-    runner: vllm
-    vllm:
-      profile: syv_qwen38_single
-      profile_root: /opt/qwen38-27b-rtx3090
-      launcher: single-user/start_qwen.sh
-      model_root: /workspace/storage-tmp/llama-models
-      model_dir: Qwen3.8-27B-W4A16-AutoRound-fast
-      dflash_dir: Qwen3.8-27B-DFlash2-W4A16
-      profile_revision: 8d09ec58eb8d7093b1b52591600e90df7f557b7c
-      speculative_mode: dflash2 # mtp, dflash2, or off
-      context_profile: fast     # fast, long, or huge
-      prefix_cache: true
-      tools: true
-      vision: false
-      gpu_memory_utilization: 0.93
-      max_sequences: 8
-      resident_bytes: 25769803776
-      startup_timeout: 900
-      shutdown_timeout: 60
+  qwen4-35b-a3b:
+    runner: rusting_strata
+    file: llama-models/qwen4/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+    ple: llama-models/qwen4/Qwen4-35B-A3B-engram-Q8_0.gguf_file
+    chat_format: null
+    native_tools: true
+    native_tool_format: qwen_gguf
+    multimodal:
+      projector: llama-models/qwen4/mmproj-BF16.gguf
+      use_gpu: false
+    runtime:
+      n_ctx: 262144
+      parallel: 1
+      kv_unified: true
+      numa_node: 1
+      n_gpu_layers: -1
+      n_cpu_moe: 15
+      moe_cache_mib: 1536
+      moe_cache_cpu_share: 0.70
+      n_batch: 2048
+      n_ubatch: 512
+      n_threads: 10
+      n_threads_batch: 10
+      flash_attn: true
+      offload_kqv: true
+      use_mmap: false
+      lazy_mode: off
+      tensor_overrides:
+        - per_layer_token_embd=CPU
+      type_k: q8_0
+      type_v: q8_0
     sampling:
-      min_p: 0
-      max_tokens: 2048
+      temperature: 1.0
+      top_p: 0.95
+      top_k: 20
+      min_p: 0.0
+      repeat_penalty: 1.0
+      max_tokens: 32768
+      max_output_tokens: 262144
+    speculative:
+      mode: draft_mtp
+      num_pred_tokens: 2
 ```
 
-`profile_root` and optional `model_root` are absolute external roots.
-`launcher` is an exact relative path beneath `profile_root`; `model_dir` is an
-exact relative path beneath `model_root`, which defaults to `profile_root`.
-`max_sequences` preserves the upstream profile's CUDA-graph and resident-state
-planning. CALS still serializes public requests, so this does not permit
-concurrent CALS generations.
-For `speculative_mode: dflash2`, optional `dflash_dir` is likewise an exact
-relative prepared-drafter path beneath `model_root`; CALS forwards it as the
-profile's fixed `DRAFT` environment variable.
-CALS rejects traversal, symlink escapes, arbitrary commands, unrecognized
-profiles, profile revisions other than the pinned commit, tracked profile
-modifications, unsupported vLLM versions/capabilities, and incomplete model
-directories. `resident_bytes` is the whole-runtime reservation used by Comfy
-model management; it is not a per-layer offload setting.
+When `use_gpu: false` is set on `rusting_strata`, CALS sets
+`STRATA_VISION_CPU=1` so image encoding runs on the CPU.
 
-The managed child always uses private `127.0.0.1` transport, a fresh internal
-API key, and a fixed allowlist of profile settings. The upstream profile's
-fixed private served-model ID is mapped from and back to the public CALS alias;
-it is never exposed by CALS. CALS starts the installed launcher directly,
-never the profile's Docker Compose or systemd service. A configured but unavailable
-nondefault vLLM alias fails with a CALS `503` before it reserves a queue ticket;
-existing llama-server aliases and health remain available.
+### Image-heavy vision (`rusting_strata`)
 
-#### vLLM cold startup
+To run the multimodal projector in VRAM, set `multimodal.use_gpu: true` and
+lower `n_ctx` (for example `196608` on `qwen4-35b-a3b-fastvision` or `128000` on
+`qwen4-35b-a3b-ub-fastvision`). When `use_gpu: true` and `vram_margin_mib` is
+non-zero, CALS sets `--vram-margin` to at least the projector file size plus
+1536 MiB.
 
-The first vLLM launch is intentionally slow. The pinned profile documents a
-multi-minute first run for `torch.compile`, CUDA graph capture, and initial
-profiling/warmup; compiled artifacts are retained in the profile user's vLLM
-compile cache, so a matching warm launch is normally shorter. CALS preserves
-the profile's intended `CTX=fast` DFlash2 settings: **65,536** context and a
-**1–2,048** compile range (`--max-num-batched-tokens 2048`). It does not reduce
-those settings or disable compilation.
+### Long context (`rusting_strata` or `llama_server`)
 
-While a selected runner starts, `GET /cals/health` returns HTTP `503` with
-`status: "starting"` rather than reporting a false healthy result. Its
-`startup` object includes the public alias, runner, phase, elapsed seconds,
-and seconds since the latest runner output. vLLM phases include
-`loading_weights`, `compiling`, `warming_up`, and `starting_api`. The original
-completion request waits only up to its configured `vllm.startup_timeout`
-(900 seconds in the example). CALS logs a bounded-output startup heartbeat
-every 30 seconds, and emits a no-output warning after 120 seconds while the
-owned process remains alive; compilation/warmup silence alone is not treated
-as a failure. A dead API process, an observed dead EngineCore process, or the
-configured startup timeout fails the request and retains a diagnostic log tail.
-vLLM's `/health` readiness probe is a successful empty `200` response; CALS
-then verifies the authenticated `/v1/models` response contains its private
-served-model ID. A non-200 or malformed model response fails immediately with
-its bounded status/body reason instead of polling opaquely to the startup
-timeout. The generated private Bearer key is never logged; any occurrence in
-an upstream error body is redacted.
+- **512k single-slot (`qwen4-35b-a3b-ub-longctx`, `rusting_strata`)**: sets
+  `n_ctx: 512000`, `parallel: 1`, `vram_margin_mib: 2560`, CPU `mmproj`, and
+  `max_output_tokens: 393216`. Profile `runtime.vram_margin_mib` overrides
+  `rusting_strata.vram_margin_mib` (`0` disables `--vram-margin`).
+- **512k two-slot batching (`qwen4-35b-a3b-maxctx`, `llama_server`)**: sets
+  `n_ctx: 512000`, `parallel: 2`, `kv_unified: true`, `n_cpu_moe: 28`,
+  `moe_cache_mib: 1536`, `moe_cache_cpu_share: 0.70`, and
+  `max_output_tokens: 393216`. Consecutive requests for the same alias run
+  together up to `parallel`.
 
-For the verified RTX 3090 setup, an interrupted first run showed roughly 46
-seconds for weight loading, 104 seconds for backbone compilation, 107 seconds
-for the initial profiling/warmup run, and 34 seconds for DFlash-head
-compilation before its final startup work. Allow the full configured timeout on
-a cold cache. A PyTorch `expandable_segments ... memory mapping failed with
-OOM` warning followed by successful weight loading is an allocator fallback,
-not a completed vLLM OOM; it does not by itself make CALS fail. A subsequent
-CUDA OOM or dead EngineCore is a capacity failure. Keep the pinned `GPU_UTIL`
-of `0.93`, let CALS evict Comfy-managed models, and do not run another GPU
-workload during startup.
+In `llama_server`, `use_mmap: false` and `use_mlock: false` map to
+`--load-mode none`. In `rusting_strata`, `use_mmap: false` maps to `--arena`.
 
-The profile supports OpenAI JSON/SSE chat and text completion. With `tools:
-true`, CALS enables its `qwen3_coder` tool parser. With `vision: true`, it
-accepts one typed OpenAI image per prompt and enables the profile's CPU
-vision-tower offload, which is required for DFlash2 on a 24 GiB GPU. The
-profile's MTP/DFlash2, context, GPU, vision, tool, and cache settings are
-YAML-only; request sampling behavior remains the same as llama-server.
+### Speculative decoding modes
 
-For `speculative_mode: mtp` or `dflash2`, the pinned vLLM profile does not
-support `min_p` or `logit_bias`. Set the model's YAML
-`sampling.min_p: 0` explicitly. CALS omits an effective `min_p: 0` and a null
-or empty `logit_bias` from JSON and SSE upstream payloads. It rejects a
-nonzero `min_p` or non-empty `logit_bias` with OpenAI `400
-invalid_request_error` before queueing/loading; select
-`speculative_mode: off` in YAML to use either setting. A non-speculative vLLM
-alias forwards both supported request fields unchanged. llama-server sampling
-behavior is unchanged and does not receive `logit_bias` from CALS.
+`speculative.mode` options:
 
-## API
+- `off`: disables speculation.
+- `prompt_lookup`: n-gram lookup (`ngram-simple`) using `max_ngram_size` and
+  `num_pred_tokens`.
+- `draft_model`: another configured alias via `speculative.model`.
+- `draft_dflash`: DFlash GGUF sidecar via `speculative.file`. Startup fails if
+  DFlash fails to load.
+- `draft_mtp`: embedded MTP head (`num_pred_tokens`) or an external MTP GGUF
+  sidecar via `speculative.file`.
 
-The default prefix provides both short and `/v1` forms:
+Example `draft_dflash` configuration:
 
-| Method | Endpoint |
-|---|---|
-| GET | `/cals/health`, `/cals/v1/health` |
-| GET | `/cals/models`, `/cals/v1/models` |
-| GET | `/cals/models/{alias}`, `/cals/v1/models/{alias}` |
-| POST | `/cals/models/free`, `/cals/v1/models/free` |
-| POST | `/cals/chat/completions`, `/cals/v1/chat/completions` |
-| POST | `/cals/completions`, `/cals/v1/completions` |
+```yaml
+speculative:
+  mode: draft_dflash
+  file: dflash-kquant.gguf
+  num_pred_tokens: 8
+  min_pred_tokens: 0
+  min_probability: 0.0
+  n_gpu_layers: -1
+```
 
-Chat and text completion responses retain OpenAI JSON shapes, SSE chunks, usage,
-finish reasons, stop strings, tool calls, and final `data: [DONE]`. CALS
-validates requests and model aliases before forwarding only the accepted request
-shape over an authenticated private loopback or Unix-socket connection. The
-private port/socket, API key, model paths, and upstream model discovery are not
-public API.
+## Native tools
 
-Configured multimodal models accept typed OpenAI `image_url` content, including
-data URIs. The stock server owns MTMD projector attachment and template/tool
-handling.
+Setting `native_tools: true` avoids `llama-server` GBNF grammar generation.
+CALS validates the OpenAI `tools` payload, prepends a tool catalog to the
+messages, removes `tools` and `tool_choice` before calling the runner, and
+parses the model output into OpenAI `tool_calls`.
 
-### Tool request limits
+`native_tool_format` options:
 
-For ordinary chat, omit `tools` entirely. CALS also accepts a source-compatible
-`tools` array with `tool_choice: "none"`; it removes both fields before the
-private llama-server request because tools are semantically disabled.
+- `qwen_gguf`: uses the GGUF-embedded chat template and parses Qwen XML
+  `<tool_call><function=NAME><parameter=ARG>VALUE</parameter></function></tool_call>`
+  (including the `function=NAME>` variant without `<`).
+- `qwen`: passes `cals/templates/qwen-native-tools.jinja` via
+  `--chat-template-file` with the same XML parser.
+- `muse_glimmer`: passes `cals/templates/muse-glimmer-native-tools.jinja` and
+  `--special`, and parses one ATEM `<atem:function_calls>` block addressed to a
+  tool recipient while ignoring `to=self` and `to=user` blocks.
 
-Active tool requests (`auto`, `required`, a named function, or omitted
-`tool_choice` with tools) are structurally validated before queueing or model
-loading. For `runner: llama_server`, CALS additionally applies llama.cpp
-grammar limits: at most **32** functions, **12,288 UTF-8 bytes** across compact
-JSON schemas, schema depth **8**, **96** schema values per function, **32**
-entries per schema container, and **1,024 UTF-8 bytes** per
-schema/name/description string. Schema `minItems`, `maxItems`, `minLength`,
-and `maxLength` are each limited to **16**. Over-limit llama-server requests
-return OpenAI `400 invalid_request_error` naming `tools`; CALS does not reserve
-a queue ticket or load a runtime. `runner: vllm` has no CALS tool catalog size
-or schema-complexity limits; structurally valid OpenAI tools are forwarded to
-the selected profile unchanged.
+Malformed XML/ATEM blocks, unknown tool names, repeated argument keys, or
+undeclared argument names return HTTP `400`.
 
-When tool calls are needed, send only the minimal relevant function subset with
-small schemas, not a full Copilot host tool catalog. Clients that do not need
-tools should omit `tools` as the preferred form; `tool_choice: "none"` remains
-safe when a shared client cannot omit it.
+When `native_tools: false` on `llama_server`, `tools` is forwarded to
+`llama-server` and checked against grammar limits: at most 32 functions,
+12,288 UTF-8 bytes across schemas, depth 8, 96 values per schema, 32 entries per
+container, 1,024 UTF-8 bytes per string, and `minItems`/`maxItems`/`minLength`/`maxLength`
+up to 16.
+
+Sending `"tool_choice": "none"` removes both `tools` and `tool_choice` so
+clients can pass a tool list without enabling tool calls.
+
+## API endpoints and examples
+
+Both `/cals/...` and `/cals/v1/...` routes are registered, with CORS headers and
+`OPTIONS` preflight support:
+
+| Method | Endpoints | Purpose |
+|---|---|---|
+| GET | `/cals/health`, `/cals/v1/health` | Status (`ok`, `starting`, `unhealthy`) |
+| GET | `/cals/models`, `/cals/v1/models` | List configured model aliases |
+| GET | `/cals/models/{alias}`, `/cals/v1/models/{alias}` | Retrieve alias metadata |
+| POST | `/cals/models/free`, `/cals/v1/models/free` | Unload runner |
+| POST | `/cals/chat/completions`, `/cals/v1/chat/completions` | Chat completions (JSON or SSE) |
+| POST | `/cals/completions`, `/cals/v1/completions` | Text completions (`llama_server` only) |
+
+### Health check
+
+While a runner is starting, `GET /cals/health` returns HTTP `503`:
+
+```json
+{
+  "status": "starting",
+  "default_model": "qwen4-35b-a3b",
+  "loaded_model": null,
+  "startup": {
+    "alias": "qwen4-35b-a3b",
+    "runner": "rusting_strata",
+    "phase": "loading_model",
+    "elapsed_seconds": 12,
+    "last_output_seconds_ago": 1,
+    "error": null
+  }
+}
+```
+
+### Chat completion
+
+`stream` defaults to `true` (SSE). Set `"stream": false` for a JSON response.
+Request `max_tokens` (or `max_completion_tokens`) must not exceed the model's
+`sampling.max_output_tokens`. `reasoning_effort` and `chat_template_kwargs` are
+forwarded when provided.
+
+```bash
+curl -s http://127.0.0.1:8188/cals/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen4-35b-a3b",
+    "stream": false,
+    "reasoning_effort": "medium",
+    "messages": [
+      {"role": "user", "content": "List three prime numbers."}
+    ]
+  }'
+```
+
+### Multimodal chat request
+
+Models with `multimodal.projector` accept OpenAI `image_url` content parts:
+
+```bash
+curl -s http://127.0.0.1:8188/cals/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen4-35b-a3b-fastvision",
+    "stream": false,
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "Describe the image."},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}
+      ]
+    }]
+  }'
+```
+
+### Tool calling request
+
+```bash
+curl -s http://127.0.0.1:8188/cals/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen4-35b-a3b",
+    "stream": false,
+    "messages": [
+      {"role": "user", "content": "What is the weather in Berlin?"}
+    ],
+    "tools": [{
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get current weather for a city.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {"type": "string"}
+          },
+          "required": ["city"]
+        }
+      }
+    }],
+    "tool_choice": "auto"
+  }'
+```
+
+### Unloading the runner
+
+To release GPU memory before running another tool outside ComfyUI:
+
+```bash
+curl -s -X POST http://127.0.0.1:8188/cals/models/free
+```
 
 ## Queueing and lifecycle
 
-CALS tickets enter ComfyUI's `PromptQueue`, so workflows and generations execute
-FIFO. Before CALS starts its private server, ComfyUI-managed models are evicted.
-Before a regular workflow starts, CALS cancels any active upstream stream,
-waits for native generation to stop, then terminates its process and releases
-its GPU allocations.
+- CALS requests enter ComfyUI's `PromptQueue` alongside workflows.
+- Before starting a runner, CALS unloads ComfyUI-managed models.
+- Requests for the loaded alias reuse the runner and its prompt cache. When
+  `runtime.parallel > 1`, queued requests for the same alias run concurrently
+  up to `parallel`.
+- Switching aliases, starting a ComfyUI workflow, calling `/cals/models/free`
+  (or ComfyUI `/free`), or shutting down stops the runner process and frees
+  VRAM.
+- `llama_server` connects over a Unix domain socket on Linux/macOS and loopback
+  TCP on Windows. `rusting_strata` connects over loopback TCP (`127.0.0.1`).
 
-The active same-alias runner remains alive between CALS requests, retaining
-matching KV prefixes (`--cache-prompt` for llama-server or profile prefix
-caching for vLLM). A client disconnect cancels only that request and retains
-the process; an alias switch, workflow handoff, core `/free`, CALS free
-endpoint, or shutdown terminates it. vLLM is terminated as its owned POSIX
-process group so API and engine workers cannot survive an unload. CALS reports
-whole-process residency through Comfy's normal model-manager interface; partial
-layer offload is intentionally unsupported.
+## Restarting after changes
 
-The server's stdout/stderr is logged with the CALS alias. Final native timings
-drive `tqdm` prompt-processing and generation-rate output; DFlash acceptance
-diagnostics remain visible in the Comfy console.
+CALS loads `cals.yaml` once at ComfyUI startup. Restart `comfyui.service` (or
+ComfyUI) after changing `cals.yaml` or plugin files.

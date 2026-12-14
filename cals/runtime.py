@@ -4,9 +4,8 @@ import http.client
 import json
 import logging
 import os
-import platform
-import re
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -21,41 +20,39 @@ from typing import Any, Iterator, Mapping
 from .config import (
     CalsConfig,
     ModelConfig,
-    VllmConfig,
     dflash_path_key,
+    mtp_path_key,
+    model_file_size,
+    ple_path_key,
     projector_path_key,
-    vllm_dflash_path_key,
-    vllm_launcher_path_key,
 )
 from .errors import CalsDependencyError, CalsRuntimeError
 
 
 logger = logging.getLogger("cals.runtime")
 
+# Head-room a GPU-resident vision projector needs *inside* the ``--vram-margin`` floor:
+# the projector itself plus its activation/encode scratch, which rusting_strata allocates
+# after the expert budget has already been committed.
+_STRATA_VISION_VRAM_HEADROOM_MIB = 1536
+
 _BASE_CAPABILITIES = (
     "--model",
     "--offline",
     "--no-webui",
     "--parallel",
-    "--no-cont-batching",
     "--cache-prompt",
+    "--no-context-shift",
     "--jinja",
     "--api-key",
     "--host",
     "--port",
     "--load-mode",
 )
-_VLLM_BASE_CAPABILITIES = (
-    "--served-model-name",
-    "--host",
-    "--port",
-    "--api-key",
-    "--gpu-memory-utilization",
-    "--max-model-len",
-    "--max-num-seqs",
-)
-_VLLM_STARTUP_HEARTBEAT_SECONDS = 30.0
-_VLLM_STARTUP_NO_OUTPUT_WARNING_SECONDS = 120.0
+_NATIVE_TOOLS_TEMPLATES = {
+    "qwen": Path(__file__).parent / "templates" / "qwen-native-tools.jinja",
+    "muse_glimmer": Path(__file__).parent / "templates" / "muse-glimmer-native-tools.jinja",
+}
 
 
 @dataclass
@@ -128,9 +125,33 @@ def _required_capabilities(config: CalsConfig) -> set[str]:
     for model in config.models.values():
         if model.runner != "llama_server":
             continue
+        assert model.runtime is not None
         assert model.speculative is not None
+        required.add("--no-cont-batching" if model.runtime.parallel == 1 else "--cont-batching")
+        if model.runtime.kv_unified:
+            required.add("--kv-unified")
+        if model.runtime.n_cpu_moe:
+            required.add("--n-cpu-moe")
+        if model.runtime.moe_cache_mib:
+            required.add("--moe-cache-mib")
+        if model.runtime.moe_cache_cpu_share is not None:
+            required.add("--moe-cache-cpu-share")
+        if model.runtime.lazy_mode is not None:
+            required.add("--lazy-mode")
+        if model.runtime.tensor_overrides:
+            required.add("--override-tensor")
+        if model.runtime.reasoning_effort is not None:
+            required.add("--reasoning-effort")
+        if model.runtime.reasoning_preserve is not None:
+            required.add("--reasoning-preserve" if model.runtime.reasoning_preserve else "--no-reasoning-preserve")
+        if model.ple is not None:
+            required.add("--ple")
         if model.chat_format is not None:
             required.add("--chat-template")
+        if model.native_tools and model.native_tool_format in {"qwen", "muse_glimmer"}:
+            required.add("--chat-template-file")
+            if model.native_tool_format == "muse_glimmer":
+                required.add("--special")
         if model.multimodal.projector is not None:
             required.add("--mmproj")
         speculative = model.speculative
@@ -149,13 +170,89 @@ def _required_capabilities(config: CalsConfig) -> set[str]:
                     "--spec-draft-p-min",
                 )
             )
+        elif speculative.mode == "draft_mtp":
+            required.update(("--spec-type", "draft-mtp"))
+            if speculative.file is not None:
+                required.update(("--model-draft", "--spec-draft-n-max", "--gpu-layers-draft"))
+            elif speculative.explicit_num_pred_tokens:
+                required.add("--spec-draft-n-max")
     return required
 
 
-def validate_llama_server_install(config: CalsConfig) -> str:
-    executable = config.llama_server.executable
+_STRATA_KV_MAP = {
+    "f16": "f16",
+    "q8": "q8",
+    "q8_0": "q8",
+    "q4": "q4",
+    "q4_0": "q4",
+    "q2": "q2",
+    "q2_k": "q2",
+    "turbo4": "turbo4",
+    "turbo4-3": "turbo4-3",
+    "turbo4-2": "turbo4-2",
+    "turbo3": "turbo3",
+    "turbo2": "turbo2",
+    "turbo3-2": "turbo3-2",
+}
+
+
+def _strata_kv_type(value: str | None) -> str | None:
+    if value is None:
+        return None
+    mapped = _STRATA_KV_MAP.get(value.lower())
+    if mapped is None:
+        raise CalsDependencyError(f"Unsupported rusting_strata KV cache type {value!r}.")
+    return mapped
+
+
+def _required_strata_capabilities(config: CalsConfig) -> set[str]:
+    required = {"--model", "--alias", "--addr", "--api-key", "--no-webui", "--ctx", "--parallel"}
+    for model in config.models.values():
+        if model.runner != "rusting_strata":
+            continue
+        assert model.runtime is not None
+        assert model.speculative is not None
+        assert model.multimodal is not None
+        if model.runtime.n_gpu_layers != 0:
+            required.update(("--gpu", "--backend"))
+        if model.runtime.n_batch:
+            required.add("--chunk")
+        if model.runtime.n_threads is not None:
+            required.add("--threads")
+        if not model.runtime.use_mmap:
+            required.add("--arena")
+        if model.runtime.type_k is not None or model.runtime.type_v is not None:
+            if model.runtime.type_k == model.runtime.type_v:
+                required.add("--kv")
+            else:
+                required.update(("--k", "--v"))
+        if model.runtime.reasoning_effort is not None:
+            required.add("--reasoning-effort")
+        if model.runtime.reasoning_preserve is not None:
+            required.add("--preserve-thinking")
+        if config.rusting_strata is not None and config.rusting_strata.vram_margin_mib is not None:
+            required.add("--vram-margin")
+        if model.ple is not None:
+            required.add("--ple")
+        if model.multimodal.projector is not None:
+            required.add("--mmproj")
+        if model.speculative.mode == "draft_mtp":
+            required.add("--mtp")
+            if model.speculative.file is not None:
+                required.add("--mtp-model")
+        elif model.speculative.mode == "prompt_lookup":
+            required.update(("--spec-type", "--spec-ngram-size-n", "--spec-ngram-size-m"))
+        elif model.speculative.mode in {"draft_model", "draft_dflash"}:
+            required.update(("--draft-model", "--mtp"))
+    return required
+
+
+def _validate_rusting_strata_install(config: CalsConfig) -> str:
+    if config.rusting_strata is None:
+        raise CalsDependencyError("CALS rusting_strata configuration is missing.")
+    executable = config.rusting_strata.executable
     if not _path_is_executable(executable):
-        raise CalsDependencyError(f"CALS llama-server executable does not exist or is not executable: {executable}.")
+        raise CalsDependencyError(f"CALS rusting_strata executable does not exist or is not executable: {executable}.")
     try:
         version = subprocess.run(
             [str(executable), "--version"],
@@ -165,187 +262,94 @@ def validate_llama_server_install(config: CalsConfig) -> str:
             timeout=10,
         )
         help_result = subprocess.run(
-            [str(executable), "--help"],
+            [str(executable), "serve", "--help"],
             check=False,
             capture_output=True,
             text=True,
             timeout=10,
         )
     except OSError as error:
-        raise CalsDependencyError(f"Unable to execute CALS llama-server {executable}: {error}") from error
+        raise CalsDependencyError(f"Unable to execute CALS rusting_strata {executable}: {error}") from error
     except subprocess.TimeoutExpired as error:
-        raise CalsDependencyError(f"CALS llama-server {executable} timed out during capability validation.") from error
+        raise CalsDependencyError(f"CALS rusting_strata {executable} timed out during capability validation.") from error
 
     version_text = (version.stdout or version.stderr).strip() or "unknown version"
     if version.returncode != 0:
         raise CalsDependencyError(
-            f"CALS llama-server {executable} failed '--version' capability validation: {version_text}"
+            f"CALS rusting_strata {executable} failed '--version' capability validation: {version_text}"
         )
     output = f"{help_result.stdout}\n{help_result.stderr}"
     if help_result.returncode != 0:
         raise CalsDependencyError(
-            f"CALS llama-server {version_text} failed '--help' capability validation: {output.strip()}"
+            f"CALS rusting_strata {version_text} failed 'serve --help' capability validation: {output.strip()}"
         )
-    missing = sorted(capability for capability in _required_capabilities(config) if capability not in output)
+    missing = sorted(capability for capability in _required_strata_capabilities(config) if capability not in output)
     if missing:
         raise CalsDependencyError(
-            f"CALS llama-server {version_text} lacks required capability "
+            f"CALS rusting_strata {version_text} lacks required capability "
             f"{', '.join(repr(capability) for capability in missing)}."
         )
     return version_text
 
 
-def _vllm_model(config: CalsConfig, alias: str) -> tuple[ModelConfig, VllmConfig]:
-    try:
-        model = config.models[alias]
-    except KeyError as error:
-        raise CalsRuntimeError(f"Unknown CALS model alias {alias!r}.") from error
-    if model.runner != "vllm" or model.vllm is None:
-        raise CalsRuntimeError(f"CALS model {alias!r} is not configured for the vllm runner.")
-    return model, model.vllm
+def validate_llama_server_install(config: CalsConfig) -> str:
+    uses_llama = any(model.runner == "llama_server" for model in config.models.values())
+    uses_strata = any(model.runner == "rusting_strata" for model in config.models.values())
+    versions: list[str] = []
 
-
-def _vllm_executable(profile: VllmConfig) -> Path:
-    return profile.profile_root / "venv" / "bin" / "vllm"
-
-
-def _run_profile_command(command: list[str], description: str, timeout: int = 10) -> str:
-    try:
-        result = subprocess.run(
-            command,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except OSError as error:
-        raise CalsDependencyError(f"Unable to run CALS vllm {description}: {error}") from error
-    except subprocess.TimeoutExpired as error:
-        raise CalsDependencyError(f"CALS vllm {description} timed out during validation.") from error
-    output = f"{result.stdout}\n{result.stderr}".strip()
-    if result.returncode != 0:
-        raise CalsDependencyError(f"CALS vllm {description} failed: {output or 'no output'}.")
-    return output
-
-
-def validate_vllm_profile(config: CalsConfig, alias: str, paths: Mapping[str, Path]) -> str:
-    if os.name == "nt":
-        raise CalsDependencyError("CALS vllm runner requires native Linux or WSL2; Windows-native vllm is unsupported.")
-    _, profile = _vllm_model(config, alias)
-    launcher = paths.get(vllm_launcher_path_key(alias))
-    model_path = paths.get(alias)
-    if launcher is None or not _path_is_executable(launcher):
-        raise CalsDependencyError(f"CALS vllm launcher for {alias!r} does not exist or is not executable.")
-    if model_path is None or not model_path.is_dir():
-        raise CalsDependencyError(f"CALS vllm model directory for {alias!r} does not exist.")
-    missing_model_files = [
-        name for name in ("config.json", "tokenizer.json") if not (model_path / name).is_file()
-    ]
-    if missing_model_files or not any(model_path.glob("*.safetensors")):
-        missing = ", ".join([*missing_model_files, "model .safetensors weights"])
-        raise CalsDependencyError(
-            f"CALS vllm model directory for {alias!r} is not a prepared syv_qwen38_single model: missing {missing}."
-        )
-    if profile.dflash_dir is not None:
-        dflash_path = paths.get(vllm_dflash_path_key(alias))
-        if dflash_path is None or not (dflash_path / "config.json").is_file() or not any(dflash_path.glob("*.safetensors")):
-            raise CalsDependencyError(
-                f"CALS vllm DFlash2 drafter for {alias!r} is not a prepared syv_qwen38_single model."
+    if uses_llama:
+        if config.llama_server is None:
+            raise CalsDependencyError("CALS llama_server configuration is missing.")
+        executable = config.llama_server.executable
+        if not _path_is_executable(executable):
+            raise CalsDependencyError(f"CALS llama-server executable does not exist or is not executable: {executable}.")
+        try:
+            version = subprocess.run(
+                [str(executable), "--version"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
             )
-    revision = _run_profile_command(
-        ["git", "-C", str(profile.profile_root), "rev-parse", "HEAD"],
-        f"profile revision check for {alias!r}",
-    ).strip()
-    if revision != profile.profile_revision:
-        raise CalsDependencyError(
-            f"CALS vllm profile for {alias!r} is at {revision!r}; expected pinned revision "
-            f"{profile.profile_revision!r}."
-        )
-    status = _run_profile_command(
-        ["git", "-C", str(profile.profile_root), "status", "--porcelain", "--untracked-files=no"],
-        f"profile cleanliness check for {alias!r}",
-    )
-    if status:
-        raise CalsDependencyError(f"CALS vllm profile for {alias!r} has tracked local modifications.")
-    executable = _vllm_executable(profile)
-    if not _path_is_executable(executable):
-        raise CalsDependencyError(f"CALS vllm executable does not exist or is not executable: {executable}.")
-    version = _run_profile_command([str(executable), "--version"], f"version check for {alias!r}", timeout=60)
-    if re.search(r"\b0\.28(?:\.\d+)?\b", version) is None:
-        raise CalsDependencyError(f"CALS vllm profile for {alias!r} requires vLLM 0.28.x, got: {version}.")
-    help_text = _run_profile_command(
-        [str(executable), "serve", "--help=all"],
-        f"capability check for {alias!r}",
-        timeout=60,
-    )
-    required = set(_VLLM_BASE_CAPABILITIES)
-    if profile.prefix_cache:
-        required.add("--enable-prefix-caching")
-    if profile.tools:
-        required.update(("--enable-auto-tool-choice", "--tool-call-parser"))
-    if profile.vision:
-        required.update(("--limit-mm-per-prompt", "--mm-processor-kwargs"))
-    else:
-        required.add("--language-model-only")
-    if profile.speculative_mode != "off":
-        required.add("--speculative-config")
-    missing = sorted(capability for capability in required if capability not in help_text)
-    if missing:
-        raise CalsDependencyError(
-            f"CALS vllm profile for {alias!r} lacks required capability "
-            f"{', '.join(repr(capability) for capability in missing)}."
-        )
-    return version
+            help_result = subprocess.run(
+                [str(executable), "--help"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except OSError as error:
+            raise CalsDependencyError(f"Unable to execute CALS llama-server {executable}: {error}") from error
+        except subprocess.TimeoutExpired as error:
+            raise CalsDependencyError(f"CALS llama-server {executable} timed out during capability validation.") from error
 
+        version_text = (version.stdout or version.stderr).strip() or "unknown version"
+        if version.returncode != 0:
+            raise CalsDependencyError(
+                f"CALS llama-server {executable} failed '--version' capability validation: {version_text}"
+            )
+        output = f"{help_result.stdout}\n{help_result.stderr}"
+        if help_result.returncode != 0:
+            raise CalsDependencyError(
+                f"CALS llama-server {version_text} failed '--help' capability validation: {output.strip()}"
+            )
+        missing = sorted(capability for capability in _required_capabilities(config) if capability not in output)
+        if missing:
+            raise CalsDependencyError(
+                f"CALS llama-server {version_text} lacks required capability "
+                f"{', '.join(repr(capability) for capability in missing)}."
+            )
+        versions.append(version_text)
 
-def build_vllm_environment(
-    config: CalsConfig,
-    alias: str,
-    paths: Mapping[str, Path],
-    endpoint: str,
-    api_key: str,
-) -> dict[str, str]:
-    _, profile = _vllm_model(config, alias)
-    model_path = paths[alias]
-    allowed_parent_environment = (
-        "HOME",
-        "PATH",
-        "LD_LIBRARY_PATH",
-        "CUDA_HOME",
-        "XDG_CACHE_HOME",
-        "HF_HOME",
-    )
-    environment = {
-        key: os.environ[key]
-        for key in allowed_parent_environment
-        if key in os.environ
-    }
-    environment.update(
-        {
-            "HOST": "127.0.0.1",
-            "PORT": endpoint,
-            "VLLM_API_KEY": api_key,
-            "MODEL": str(model_path),
-            "SPEC": profile.speculative_mode,
-            "CTX": profile.context_profile,
-            "PREFIX_CACHE": "1" if profile.prefix_cache else "0",
-            "TOOLS": "1" if profile.tools else "0",
-            "VISION": "1" if profile.vision else "0",
-            "VISION_OFFLOAD": "1",
-            "GPU_UTIL": str(profile.gpu_memory_utilization),
-            "MAX_SEQS": str(profile.max_sequences),
-        }
-    )
-    if profile.dflash_dir is not None:
-        environment["DRAFT"] = str(paths[vllm_dflash_path_key(alias)])
-    if os.environ.get("WSL_DISTRO_NAME") or "microsoft" in platform.release().lower():
-        environment["VLLM_WSL2_ENABLE_PIN_MEMORY"] = "1"
-    return environment
+    if uses_strata:
+        versions.append(_validate_rusting_strata_install(config))
 
-
-def build_vllm_command(config: CalsConfig, alias: str, paths: Mapping[str, Path]) -> list[str]:
-    _vllm_model(config, alias)
-    return [str(paths[vllm_launcher_path_key(alias)])]
+    if any(
+        model.runtime is not None and model.runtime.numa_node is not None
+        for model in config.models.values()
+    ) and shutil.which("numactl") is None:
+        raise CalsDependencyError("CALS requires 'numactl' in PATH when runtime.numa_node is configured.")
+    return "; ".join(versions) if versions else "unknown version"
 
 
 def _runtime_args(model: ModelConfig) -> list[str]:
@@ -370,6 +374,18 @@ def _runtime_args(model: ModelConfig) -> list[str]:
             "mmap" if runtime.use_mmap else "mlock" if runtime.use_mlock else "none"
         ),
     ]
+    if runtime.kv_unified:
+        args.append("--kv-unified")
+    if runtime.n_cpu_moe:
+        args.extend(("--n-cpu-moe", str(runtime.n_cpu_moe)))
+    if runtime.moe_cache_mib:
+        args.extend(("--moe-cache-mib", str(runtime.moe_cache_mib)))
+    if runtime.moe_cache_cpu_share is not None:
+        args.extend(("--moe-cache-cpu-share", str(runtime.moe_cache_cpu_share)))
+    if runtime.lazy_mode is not None:
+        args.extend(("--lazy-mode", runtime.lazy_mode))
+    for override in runtime.tensor_overrides:
+        args.extend(("--override-tensor", override))
     if runtime.n_threads is not None:
         args.extend(("--threads", str(runtime.n_threads)))
     if runtime.n_threads_batch is not None:
@@ -378,10 +394,181 @@ def _runtime_args(model: ModelConfig) -> list[str]:
         args.extend(("--cache-type-k", runtime.type_k))
     if runtime.type_v is not None:
         args.extend(("--cache-type-v", runtime.type_v))
+    if runtime.reasoning_effort is not None:
+        args.extend(("--reasoning-effort", runtime.reasoning_effort))
+    if runtime.reasoning_preserve is not None:
+        args.append("--reasoning-preserve" if runtime.reasoning_preserve else "--no-reasoning-preserve")
     if model.chat_format is not None:
         args.extend(("--chat-template", model.chat_format))
+    if model.native_tools and model.native_tool_format in _NATIVE_TOOLS_TEMPLATES:
+        args.extend(("--chat-template-file", str(_NATIVE_TOOLS_TEMPLATES[model.native_tool_format])))
+        if model.native_tool_format == "muse_glimmer":
+            args.append("--special")
     if model.runtime.verbose:
         args.extend(("--verbosity", "4"))
+    return args
+
+
+def _strata_vram_margin_mib(
+    config: CalsConfig, model: ModelConfig, paths: Mapping[str, Path], alias: str
+) -> int | None:
+    """Resolve ``--vram-margin`` for a rusting_strata profile.
+
+    The engine treats the margin as a hard floor: the expert budget is sized as
+    ``free - margin`` and any later allocation that would dip under it is refused.
+    Everything allocated *after* that budget commit has to fit inside the margin,
+    so it must cover the vision projector plus its encode scratch when ``mmproj``
+    runs on the GPU, and the prefill scratch a long prompt needs (the engine's own
+    arena sizing assumes 1536 MiB). A profile-level ``runtime.vram_margin_mib``
+    overrides the global value; ``0`` disables the floor entirely.    """
+    assert config.rusting_strata is not None
+    assert model.runtime is not None
+    margin = model.runtime.vram_margin_mib
+    if margin is None:
+        margin = config.rusting_strata.vram_margin_mib
+    if margin is None or margin == 0:
+        return margin
+    if model.multimodal is not None and model.multimodal.projector is not None and model.multimodal.use_gpu:
+        try:
+            projector_mib = paths[projector_path_key(alias)].stat().st_size >> 20
+        except (KeyError, OSError):
+            projector_mib = 0
+        margin = max(margin, projector_mib + _STRATA_VISION_VRAM_HEADROOM_MIB)
+    return margin
+
+
+def _build_rusting_strata_command(
+    config: CalsConfig,
+    alias: str,
+    model: ModelConfig,
+    model_path: Path,
+    paths: Mapping[str, Path],
+    endpoint: str,
+    api_key: str,
+) -> list[str]:
+    if config.rusting_strata is None:
+        raise CalsRuntimeError("CALS rusting_strata configuration is missing.")
+    assert model.runtime is not None
+    assert model.multimodal is not None
+    assert model.speculative is not None
+    runtime = model.runtime
+    sampling = model.sampling
+    speculative = model.speculative
+
+    args: list[str] = []
+    if runtime.numa_node is not None:
+        args.extend(
+            (
+                "numactl",
+                f"--cpunodebind={runtime.numa_node}",
+                f"--membind={runtime.numa_node}",
+            )
+        )
+    addr = endpoint if ":" in endpoint else f"127.0.0.1:{endpoint}"
+    args.extend(
+        (
+            str(config.rusting_strata.executable),
+            "serve",
+            "--no-webui",
+            "--model",
+            str(model_path),
+            "--alias",
+            alias,
+            "--addr",
+            addr,
+            "--api-key",
+            api_key,
+            "--ctx",
+            str(runtime.n_ctx),
+            "--parallel",
+            str(runtime.parallel),
+            "--chunk",
+            str(runtime.n_batch),
+        )
+    )
+    if runtime.n_gpu_layers != 0:
+        args.extend(("--gpu", "--backend", "cuda"))
+    if runtime.n_threads is not None:
+        args.extend(("--threads", str(runtime.n_threads)))
+    if not runtime.use_mmap:
+        args.append("--arena")
+    margin_mib = _strata_vram_margin_mib(config, model, paths, alias)
+    if margin_mib is not None:
+        args.extend(("--vram-margin", str(margin_mib)))
+    if runtime.type_k is not None or runtime.type_v is not None:
+        mapped_k = _strata_kv_type(runtime.type_k)
+        mapped_v = _strata_kv_type(runtime.type_v)
+        if mapped_k is not None and mapped_k == mapped_v:
+            args.extend(("--kv", mapped_k))
+        else:
+            if mapped_k is not None:
+                args.extend(("--k", mapped_k))
+            if mapped_v is not None:
+                args.extend(("--v", mapped_v))
+    if runtime.reasoning_effort is not None:
+        args.extend(("--reasoning-effort", runtime.reasoning_effort))
+    if runtime.reasoning_preserve is not None:
+        args.extend(("--preserve-thinking", "true" if runtime.reasoning_preserve else "false"))
+    if model.ple is not None:
+        args.extend(("--ple", str(paths[ple_path_key(alias)])))
+    if model.multimodal.projector is not None:
+        args.extend(("--mmproj", str(paths[projector_path_key(alias)])))
+    else:
+        args.extend(("--mmproj", "none"))
+
+    if speculative.mode == "off":
+        args.extend(("--mtp", "0"))
+    elif speculative.mode == "draft_mtp":
+        args.extend(("--mtp", str(speculative.num_pred_tokens)))
+        if speculative.file is not None:
+            args.extend(("--mtp-model", str(paths[mtp_path_key(alias)])))
+    elif speculative.mode == "prompt_lookup":
+        args.extend(
+            (
+                "--spec-type",
+                "ngram-simple",
+                "--spec-ngram-size-n",
+                str(speculative.max_ngram_size),
+                "--spec-ngram-size-m",
+                str(speculative.num_pred_tokens),
+            )
+        )
+    else:
+        if speculative.mode == "draft_dflash":
+            draft_path = paths[dflash_path_key(alias)]
+        else:
+            if speculative.model is None:
+                raise CalsRuntimeError(f"Draft model for {alias!r} is not configured.")
+            try:
+                draft_path = paths[speculative.model]
+            except KeyError as error:
+                raise CalsRuntimeError(f"Draft model for {alias!r} is not resolved.") from error
+        args.extend(("--draft-model", str(draft_path), "--mtp", str(speculative.num_pred_tokens)))
+
+    args.extend(
+        (
+            "--temp",
+            str(sampling.temperature),
+            "--top-k",
+            str(sampling.top_k),
+            "--top-p",
+            str(sampling.top_p),
+            "--min-p",
+            str(sampling.min_p),
+            "--presence-penalty",
+            str(sampling.presence_penalty),
+            "--frequency-penalty",
+            str(sampling.frequency_penalty),
+            "--repeat-penalty",
+            str(sampling.repeat_penalty),
+            "--penalty-last-n",
+            str(sampling.repeat_last_n),
+            "--max-tokens",
+            str(sampling.max_output_tokens or sampling.max_tokens),
+        )
+    )
+    if sampling.seed is not None:
+        args.extend(("--seed", str(sampling.seed)))
     return args
 
 
@@ -397,27 +584,46 @@ def build_server_command(
         model_path = paths[alias]
     except KeyError as error:
         raise CalsRuntimeError(f"Unknown CALS model alias {alias!r}.") from error
-    args = [
-        str(config.llama_server.executable),
-        "--offline",
-        "--no-webui",
-        "--parallel",
-        "1",
-        "--no-cont-batching",
-        "--cache-prompt",
-        "--jinja",
-        "--api-key",
-        api_key,
-        "--model",
-        str(model_path),
-        "--alias",
-        alias,
-        "--host",
-        endpoint,
-        *_runtime_args(model),
-    ]
+    if model.runner == "rusting_strata":
+        return _build_rusting_strata_command(config, alias, model, model_path, paths, endpoint, api_key)
+    if config.llama_server is None:
+        raise CalsRuntimeError("CALS llama_server configuration is missing.")
+    assert model.runtime is not None
+    args = []
+    if model.runtime.numa_node is not None:
+        args.extend(
+            (
+                "numactl",
+                f"--cpunodebind={model.runtime.numa_node}",
+                f"--membind={model.runtime.numa_node}",
+            )
+        )
+    args.extend(
+        (
+            str(config.llama_server.executable),
+            "--offline",
+            "--no-webui",
+            "--parallel",
+            str(model.runtime.parallel),
+            "--no-cont-batching" if model.runtime.parallel == 1 else "--cont-batching",
+            "--cache-prompt",
+            "--no-context-shift",
+            "--jinja",
+            "--api-key",
+            api_key,
+            "--model",
+            str(model_path),
+            "--alias",
+            alias,
+            "--host",
+            endpoint,
+            *_runtime_args(model),
+        )
+    )
     if os.name != "nt":
         args.extend(("--port", "0"))
+    if model.ple is not None:
+        args.extend(("--ple", str(paths[ple_path_key(alias)])))
     if model.multimodal.projector is not None:
         args.extend(("--mmproj", str(paths[projector_path_key(alias)])))
         if model.multimodal.use_gpu:
@@ -439,6 +645,19 @@ def build_server_command(
                 str(speculative.num_pred_tokens),
             )
         )
+    elif speculative.mode == "draft_mtp":
+        args.extend(("--spec-type", "draft-mtp"))
+        if speculative.file is not None:
+            args.extend((
+                "--model-draft",
+                str(paths[mtp_path_key(alias)]),
+                "--spec-draft-n-max",
+                str(speculative.num_pred_tokens),
+                "--gpu-layers-draft",
+                _gpu_layers(speculative.n_gpu_layers),
+            ))
+        elif speculative.explicit_num_pred_tokens:
+            args.extend(("--spec-draft-n-max", str(speculative.num_pred_tokens)))
     else:
         if speculative.mode == "draft_dflash":
             draft_path = paths[dflash_path_key(alias)]
@@ -505,17 +724,25 @@ class LlamaRuntime:
     logs: deque[str] = field(default_factory=lambda: deque(maxlen=100))
     closed: bool = False
     startup: RuntimeStartup | None = None
-    _active_connection: http.client.HTTPConnection | None = field(default=None, init=False, repr=False)
+    _active_connections: dict[http.client.HTTPConnection, threading.Event | None] = field(default_factory=dict, init=False, repr=False)
     _connection_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _performance: LlamaPerformance = field(default_factory=LlamaPerformance, init=False, repr=False)
     _log_thread: threading.Thread | None = field(default=None, init=False, repr=False)
 
     @property
     def startup_timeout(self) -> int:
+        model = self.config.models[self.alias]
+        if model.runner == "rusting_strata" and self.config.rusting_strata is not None:
+            return self.config.rusting_strata.startup_timeout
+        assert self.config.llama_server is not None
         return self.config.llama_server.startup_timeout
 
     @property
     def shutdown_timeout(self) -> int:
+        model = self.config.models[self.alias]
+        if model.runner == "rusting_strata" and self.config.rusting_strata is not None:
+            return self.config.rusting_strata.shutdown_timeout
+        assert self.config.llama_server is not None
         return self.config.llama_server.shutdown_timeout
 
     @property
@@ -547,35 +774,6 @@ class LlamaRuntime:
     def _startup_watchdog(self) -> None:
         return None
 
-    def _startup_heartbeat(self, last_heartbeat: float) -> float:
-        if not isinstance(self, VllmRuntime) or self.startup is None:
-            return last_heartbeat
-        now = time.monotonic()
-        if now - last_heartbeat < _VLLM_STARTUP_HEARTBEAT_SECONDS:
-            return last_heartbeat
-        snapshot = self.startup.snapshot()
-        latest = self.startup.latest_output or "no vLLM output captured yet"
-        logger.info(
-            "CALS[%s] vLLM startup phase=%s elapsed=%ss output_idle=%ss latest=%s",
-            self.alias,
-            snapshot["phase"],
-            snapshot["elapsed_seconds"],
-            snapshot["last_output_seconds_ago"],
-            latest,
-        )
-        if (
-            snapshot["last_output_seconds_ago"] is not None
-            and snapshot["last_output_seconds_ago"] >= _VLLM_STARTUP_NO_OUTPUT_WARNING_SECONDS
-        ):
-            logger.warning(
-                "CALS[%s] vLLM startup has produced no output for %ss during %s; "
-                "continuing while the owned process remains alive.",
-                self.alias,
-                snapshot["last_output_seconds_ago"],
-                snapshot["phase"],
-            )
-        return now
-
     def _connection(self, timeout: float) -> http.client.HTTPConnection:
         if self.socket_path is not None:
             return _UnixHTTPConnection(self.socket_path, timeout)
@@ -602,7 +800,7 @@ class LlamaRuntime:
             body = json.loads(response.read().decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return False, "HTTP 200 with an invalid health response"
-        if isinstance(body, Mapping) and body.get("status") == "ok":
+        if isinstance(body, Mapping) and body.get("status") == "ok" and not body.get("unloaded", False):
             return True, "HTTP 200"
         return False, "HTTP 200 with a health response that did not report status 'ok'"
 
@@ -616,6 +814,7 @@ class LlamaRuntime:
         connection = self._connection(timeout)
         body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {"Authorization": f"Bearer {self.api_key}"}
+        request_started = time.monotonic()
         if body is not None:
             headers["Content-Type"] = "application/json"
         try:
@@ -624,11 +823,18 @@ class LlamaRuntime:
         except OSError as error:
             connection.close()
             raise CalsRuntimeError(f"CALS llama-server request failed for {self.alias!r}: {error}") from error
+        if method == "POST":
+            logger.info(
+                "CALS[%s] %s upstream response headers received after %.3fs (HTTP %s).",
+                self.alias,
+                self.runner_name,
+                time.monotonic() - request_started,
+                response.status,
+            )
         return connection, response
 
     def wait_ready(self) -> None:
         deadline = time.monotonic() + self.startup_timeout
-        last_heartbeat = time.monotonic()
         last_health_failure = "no health response received"
         while time.monotonic() < deadline:
             if self.startup is not None and self.startup.cancelled.is_set():
@@ -639,7 +845,6 @@ class LlamaRuntime:
                     f"{self.process.returncode}: {_tail_text(self.logs)}"
                 )
             self._startup_watchdog()
-            last_heartbeat = self._startup_heartbeat(last_heartbeat)
             try:
                 connection, response = self._request("GET", "/health", timeout=1)
             except CalsRuntimeError as error:
@@ -687,6 +892,9 @@ class LlamaRuntime:
 
     @property
     def runner_name(self) -> str:
+        model = self.config.models.get(self.alias)
+        if model is not None and model.runner == "rusting_strata":
+            return "rustingstrata"
         return "llama-server"
 
     def reset_performance(self) -> None:
@@ -706,10 +914,17 @@ class LlamaRuntime:
             generation_seconds=float(timings.get("predicted_ms", 0.0)) / 1000,
         )
 
-    def complete(self, path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def complete(
+        self,
+        path: str,
+        payload: Mapping[str, Any],
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
         connection, response = self._request("POST", path, payload, timeout=self.startup_timeout)
         with self._connection_lock:
-            self._active_connection = connection
+            self._active_connections[connection] = cancel_event
+            if cancel_event is not None and cancel_event.is_set():
+                connection.close()
         try:
             raw = response.read()
             try:
@@ -725,14 +940,20 @@ class LlamaRuntime:
             return data
         finally:
             with self._connection_lock:
-                if self._active_connection is connection:
-                    self._active_connection = None
+                self._active_connections.pop(connection, None)
             connection.close()
 
-    def stream(self, path: str, payload: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
+    def stream(
+        self,
+        path: str,
+        payload: Mapping[str, Any],
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[dict[str, Any]]:
         connection, response = self._request("POST", path, payload, timeout=self.startup_timeout)
         with self._connection_lock:
-            self._active_connection = connection
+            self._active_connections[connection] = cancel_event
+            if cancel_event is not None and cancel_event.is_set():
+                connection.close()
         try:
             if response.status >= 400:
                 raw = response.read()
@@ -761,14 +982,16 @@ class LlamaRuntime:
                 yield data
         finally:
             with self._connection_lock:
-                if self._active_connection is connection:
-                    self._active_connection = None
+                self._active_connections.pop(connection, None)
             connection.close()
 
-    def cancel(self) -> None:
+    def cancel(self, cancel_event: threading.Event | None = None) -> None:
         with self._connection_lock:
-            connection = self._active_connection
-        if connection is not None:
+            connections = [
+                conn for conn, ev in self._active_connections.items()
+                if cancel_event is None or ev is cancel_event
+            ]
+        for connection in connections:
             connection.close()
 
     def close(self) -> None:
@@ -803,97 +1026,8 @@ class LlamaRuntime:
         self.process.kill()
 
 
-@dataclass
-class VllmRuntime(LlamaRuntime):
-    runner_config: VllmConfig | None = None
-    _engine_pid: int | None = field(default=None, init=False, repr=False)
-
-    @property
-    def upstream_model_id(self) -> str:
-        return "qwen3.8-27b"
-
-    @property
-    def startup_timeout(self) -> int:
-        assert self.runner_config is not None
-        return self.runner_config.startup_timeout
-
-    @property
-    def shutdown_timeout(self) -> int:
-        assert self.runner_config is not None
-        return self.runner_config.shutdown_timeout
-
-    @property
-    def runner_name(self) -> str:
-        return "vLLM"
-
-    def _record_log_line(self, text: str) -> None:
-        match = re.search(r"\(EngineCore pid=(\d+)\)", text)
-        if match is not None:
-            self._engine_pid = int(match.group(1))
-        super()._record_log_line(text)
-
-    def _startup_phase(self, text: str) -> str:
-        lower = text.lower()
-        if "loading safetensors checkpoint shards" in lower or "loading model from scratch" in lower:
-            return "loading_weights"
-        if "torch.compile" in lower or "dynamo bytecode" in lower or "compiling a graph" in lower:
-            return "compiling"
-        if "saved aot compiled function" in lower or "initial profiling/warmup" in lower:
-            return "warming_up"
-        if "enginecore" in lower:
-            return "starting_engine"
-        if "api server" in lower:
-            return "starting_api"
-        return "initializing"
-
-    def _startup_watchdog(self) -> None:
-        if self._engine_pid is None:
-            return
-        try:
-            os.kill(self._engine_pid, 0)
-        except ProcessLookupError as error:
-            raise CalsRuntimeError(
-                f"CALS vLLM engine process {self._engine_pid} for {self.alias!r} exited during startup."
-            ) from error
-        except PermissionError:
-            return
-
-    def _health_ready(self, response: http.client.HTTPResponse) -> tuple[bool, str]:
-        if response.status == 200:
-            response.read()
-            return True, "HTTP 200"
-        return False, self._response_detail(response)
-
-    def _terminate_process(self) -> None:
-        if self.process.pid is None:
-            return
-        try:
-            os.killpg(self.process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-
-    def _kill_process(self) -> None:
-        if self.process.pid is None:
-            return
-        try:
-            os.killpg(self.process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            return
-
-    def _private_payload(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        private_payload = dict(payload)
-        private_payload["model"] = self.upstream_model_id
-        return private_payload
-
-    def complete(self, path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        return super().complete(path, self._private_payload(payload))
-
-    def stream(self, path: str, payload: Mapping[str, Any]) -> Iterator[dict[str, Any]]:
-        yield from super().stream(path, self._private_payload(payload))
-
-
-def _transport(alias: str) -> tuple[str, Path | None]:
-    if os.name != "nt":
+def _transport(alias: str, runner: str = "llama_server") -> tuple[str, Path | None]:
+    if os.name != "nt" and runner == "llama_server":
         socket_path = Path(tempfile.gettempdir()) / f"cals-{os.getpid()}-{secrets.token_hex(8)}.sock"
         return str(socket_path), socket_path
     return _loopback_transport()
@@ -911,22 +1045,30 @@ def create_runtime(
     paths: Mapping[str, Path],
     startup: RuntimeStartup | None = None,
 ) -> LlamaRuntime:
-    if config.models[alias].runner == "vllm":
-        return create_vllm_runtime(config, alias, paths, startup)
     validate_llama_server_install(config)
-    endpoint, socket_path = _transport(alias)
+    model = config.models[alias]
+    endpoint, socket_path = _transport(alias, model.runner)
     api_key = secrets.token_urlsafe(32)
     command = build_server_command(config, alias, paths, endpoint, api_key)
-    model = config.models[alias]
-    model_size = paths[alias].stat().st_size
+    model_size = model_file_size(paths[alias])
     assert model.multimodal is not None
     assert model.speculative is not None
+    if model.ple is not None:
+        model_size += paths[ple_path_key(alias)].stat().st_size
     if model.multimodal.projector is not None:
         model_size += paths[projector_path_key(alias)].stat().st_size
     if model.speculative.mode == "draft_dflash":
         model_size += paths[dflash_path_key(alias)].stat().st_size
+    elif model.speculative.mode == "draft_mtp" and model.speculative.file is not None:
+        model_size += paths[mtp_path_key(alias)].stat().st_size
     elif model.speculative.model is not None:
         model_size += paths[model.speculative.model].stat().st_size
+    env: dict[str, str] | None = None
+    if model.runner == "rusting_strata":
+        env = dict(os.environ)
+        env["STRATA_NO_UPDATE_CHECK"] = "1"
+        if model.multimodal.projector is not None and not model.multimodal.use_gpu:
+            env["STRATA_VISION_CPU"] = "1"
     try:
         process = subprocess.Popen(
             command,
@@ -935,6 +1077,7 @@ def create_runtime(
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            env=env,
         )
     except OSError as error:
         raise CalsRuntimeError(f"Failed to start CALS llama-server for {alias!r}: {error}") from error
@@ -949,55 +1092,4 @@ def create_runtime(
             raise CalsRuntimeError(
                 f"CALS DFlash startup failed for {alias!r}; no non-speculative fallback was attempted: {error}"
             ) from error
-        raise
-
-
-def create_vllm_runtime(
-    config: CalsConfig,
-    alias: str,
-    paths: Mapping[str, Path],
-    startup: RuntimeStartup | None = None,
-) -> VllmRuntime:
-    _, profile = _vllm_model(config, alias)
-    validate_vllm_profile(config, alias, paths)
-    endpoint, socket_path = _loopback_transport()
-    api_key = secrets.token_urlsafe(32)
-    command = build_vllm_command(config, alias, paths)
-    try:
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            env=build_vllm_environment(config, alias, paths, endpoint, api_key),
-            start_new_session=True,
-        )
-    except OSError as error:
-        raise CalsRuntimeError(f"Failed to start CALS vllm profile for {alias!r}: {error}") from error
-    runtime = VllmRuntime(
-        alias,
-        config,
-        paths,
-        profile.resident_bytes,
-        endpoint,
-        api_key,
-        None,
-        process,
-        runner_config=profile,
-        startup=startup,
-    )
-    logger.info(
-        "CALS[%s] starting vLLM; first launch can take several minutes for torch.compile, "
-        "CUDA graph capture, and initial profiling/warmup (timeout: %ss).",
-        alias,
-        profile.startup_timeout,
-    )
-    runtime.start_log_drain()
-    try:
-        runtime.wait_ready()
-        return runtime
-    except Exception:
-        runtime.close()
         raise

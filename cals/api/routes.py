@@ -145,7 +145,7 @@ class OpenAIRoutes:
             self.service.require_ready()
             alias = self.service.resolve_alias(parsed.model)
             self.service.preflight_alias(alias, parsed.tools, parsed.sampling)
-            queue_ticket = self.service.reserve_generation()
+            queue_ticket = self.service.reserve_generation(alias)
             if parsed.stream:
                 return await self._sse(request, self.service.stream_chat_completion(parsed, queue_ticket))
             return _json_response(
@@ -161,8 +161,8 @@ class OpenAIRoutes:
             parsed = parse_completion_request(await self._body(request))
             self.service.require_ready()
             alias = self.service.resolve_alias(parsed.model)
-            self.service.preflight_alias(alias, sampling=parsed.sampling)
-            queue_ticket = self.service.reserve_generation()
+            self.service.preflight_alias(alias, sampling=parsed.sampling, for_completions=True)
+            queue_ticket = self.service.reserve_generation(alias)
             if parsed.stream:
                 return await self._sse(request, self.service.stream_text_completion(parsed, queue_ticket))
             return _json_response(

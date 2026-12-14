@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Iterator, Mapping
 
@@ -11,6 +13,12 @@ from tqdm import tqdm
 from ..config import CalsConfig
 from ..errors import CalsUnavailableError
 from ..lifecycle import QueueTicket
+from ..runtime import LlamaRuntime
+from .native_tools import (
+    native_tool_messages,
+    transform_native_tool_response,
+    transform_native_tool_stream,
+)
 from .protocol import ChatCompletionRequest, CompletionRequest, validate_active_tool_limits
 
 
@@ -92,12 +100,17 @@ class OpenAIService:
         alias: str,
         tools: list[dict[str, Any]] | None = None,
         sampling: Mapping[str, Any] | None = None,
+        for_completions: bool = False,
     ) -> None:
         assert self.config is not None
         model = self.config.models[alias]
-        validate_active_tool_limits(tools, model.runner)
-        if tools is not None and model.runner == "vllm" and model.vllm is not None and not model.vllm.tools:
-            raise ValueError(f"CALS vllm model {alias!r} has tools disabled in cals.yaml.")
+        if for_completions and model.runner == "rusting_strata":
+            raise ValueError(
+                f"Text completions (/v1/completions) are not supported for CALS model {alias!r} "
+                "(runner 'rusting_strata'). Use /v1/chat/completions."
+            )
+        if not model.native_tools:
+            validate_active_tool_limits(tools, model.runner)
         self._sampling(alias, sampling or {})
         self.manager.preflight(alias)
 
@@ -155,24 +168,14 @@ class OpenAIService:
         model = self.config.models[alias]
         kwargs = model.sampling.request_kwargs()
         kwargs.update(overrides)
-        if model.runner != "vllm":
-            kwargs.pop("logit_bias", None)
-            return kwargs
-        assert model.vllm is not None
-        if model.vllm.speculative_mode == "off":
-            return kwargs
-        unsupported = []
-        if kwargs["min_p"] != 0:
-            unsupported.append("'min_p'")
-        if kwargs.get("logit_bias"):
-            unsupported.append("'logit_bias'")
-        if unsupported:
+        if (
+            model.sampling.max_output_tokens is not None
+            and kwargs["max_tokens"] > model.sampling.max_output_tokens
+        ):
             raise ValueError(
-                f"Field{'' if len(unsupported) == 1 else 's'} {' and '.join(unsupported)} "
-                "is unsupported by vLLM speculative decoding. Set vllm.speculative_mode to off "
-                "in cals.yaml to use it."
+                f"Field 'max_tokens' must be at most {model.sampling.max_output_tokens} "
+                f"for CALS model {alias!r}."
             )
-        kwargs.pop("min_p", None)
         kwargs.pop("logit_bias", None)
         return kwargs
 
@@ -184,24 +187,54 @@ class OpenAIService:
         normalized["model"] = alias
         return normalized
 
-    @staticmethod
     def _chat_payload(
+        self,
         request: ChatCompletionRequest,
         alias: str,
         sampling: Mapping[str, Any],
         stream: bool,
     ) -> dict[str, Any]:
+        assert self.config is not None
+        native_tools = self.config.models[alias].native_tools and request.tools is not None
         payload: dict[str, Any] = {
             "model": alias,
-            "messages": request.messages,
+            "messages": (
+                native_tool_messages(request.messages, request.tools, request.tool_choice, self.config.models[alias].native_tool_format)
+                if native_tools
+                else request.messages
+            ),
             "stream": stream,
             **sampling,
         }
-        if request.tool_choice != "none" and request.tools is not None:
+        if not native_tools and request.tool_choice != "none" and request.tools is not None:
             payload["tools"] = request.tools
-        if request.tool_choice != "none" and request.tool_choice is not None:
+        if not native_tools and request.tool_choice != "none" and request.tool_choice is not None:
             payload["tool_choice"] = request.tool_choice
+        if request.reasoning_effort is not None:
+            payload["reasoning_effort"] = request.reasoning_effort
+        if request.chat_template_kwargs is not None:
+            payload["chat_template_kwargs"] = request.chat_template_kwargs
         return payload
+
+    def _native_tool_definitions(
+        self,
+        alias: str,
+        request: ChatCompletionRequest,
+    ) -> tuple[set[str], dict[str, set[str]], str] | None:
+        assert self.config is not None
+        model = self.config.models[alias]
+        if not model.native_tools:
+            return None
+        if request.tools is None:
+            if model.native_tool_format == "muse_glimmer":
+                return set(), {}, model.native_tool_format
+            return None
+        names = {tool["function"]["name"] for tool in request.tools}
+        argument_names = {
+            tool["function"]["name"]: set(tool["function"].get("parameters", {}).get("properties", {}))
+            for tool in request.tools
+        }
+        return names, argument_names, model.native_tool_format
 
     @staticmethod
     def _completion_payload(
@@ -227,10 +260,21 @@ class OpenAIService:
         self.preflight_alias(alias, request.tools, request.sampling)
         sampling = self._sampling(alias, request.sampling)
         payload = self._chat_payload(request, alias, sampling, stream=False)
-        with self.manager.inference(alias, queue_ticket=queue_ticket) as (runtime, _):
+        with self.manager.inference(alias, queue_ticket=queue_ticket) as (runtime, request_cancel):
             progress = GenerationProgress(runtime, alias, sampling["max_tokens"])
             try:
-                return self._normalize_response(runtime.complete("/v1/chat/completions", payload), alias)
+                raw_response = (
+                    runtime.complete("/v1/chat/completions", payload, cancel_event=request_cancel)
+                    if isinstance(runtime, LlamaRuntime)
+                    else runtime.complete("/v1/chat/completions", payload)
+                )
+                response = self._normalize_response(raw_response, alias)
+                native_tool_definitions = self._native_tool_definitions(alias, request)
+                return (
+                    transform_native_tool_response(response, *native_tool_definitions)
+                    if native_tool_definitions is not None
+                    else response
+                )
             finally:
                 progress.close()
 
@@ -241,13 +285,18 @@ class OpenAIService:
     ) -> dict[str, Any]:
         self.require_ready()
         alias = self.resolve_alias(request.model)
-        self.preflight_alias(alias, sampling=request.sampling)
+        self.preflight_alias(alias, sampling=request.sampling, for_completions=True)
         sampling = self._sampling(alias, request.sampling)
         payload = self._completion_payload(request, alias, sampling, stream=False)
-        with self.manager.inference(alias, queue_ticket=queue_ticket) as (runtime, _):
+        with self.manager.inference(alias, queue_ticket=queue_ticket) as (runtime, request_cancel):
             progress = GenerationProgress(runtime, alias, sampling["max_tokens"])
             try:
-                return self._normalize_response(runtime.complete("/v1/completions", payload), alias)
+                raw_response = (
+                    runtime.complete("/v1/completions", payload, cancel_event=request_cancel)
+                    if isinstance(runtime, LlamaRuntime)
+                    else runtime.complete("/v1/completions", payload)
+                )
+                return self._normalize_response(raw_response, alias)
             finally:
                 progress.close()
 
@@ -262,13 +311,34 @@ class OpenAIService:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         request_cancel = threading.Event()
+        request_id = uuid.uuid4().hex[:8]
+        request_started = time.monotonic()
 
         def worker() -> None:
             try:
-                with self.manager.inference(alias, request_cancel, queue_ticket) as (runtime, _):
+                logger.info("CALS[%s] request=%s stream worker started.", alias, request_id)
+                with self.manager.inference(alias, request_cancel, queue_ticket) as (runtime, active_cancel):
+                    ready_at = time.monotonic()
+                    logger.info(
+                        "CALS[%s] request=%s queue/model ready after %.3fs.",
+                        alias,
+                        request_id,
+                        ready_at - request_started,
+                    )
                     progress = GenerationProgress(runtime, alias, max_tokens)
                     try:
-                        for chunk in create(runtime):
+                        first_chunk_at: float | None = None
+                        for chunk in create(runtime, active_cancel):
+                            if first_chunk_at is None:
+                                first_chunk_at = time.monotonic()
+                                logger.info(
+                                    "CALS[%s] request=%s first upstream SSE chunk after %.3fs "
+                                    "(%.3fs after queue/model ready).",
+                                    alias,
+                                    request_id,
+                                    first_chunk_at - request_started,
+                                    first_chunk_at - ready_at,
+                                )
                             progress.update()
                             loop.call_soon_threadsafe(
                                 queue.put_nowait,
@@ -276,6 +346,12 @@ class OpenAIService:
                             )
                     finally:
                         progress.close()
+                    logger.info(
+                        "CALS[%s] request=%s upstream stream completed after %.3fs.",
+                        alias,
+                        request_id,
+                        time.monotonic() - request_started,
+                    )
             except Exception as error:
                 logger.exception("CALS streaming generation failed for %s: %s", alias, error)
                 loop.call_soon_threadsafe(queue.put_nowait, ("error", error))
@@ -295,7 +371,13 @@ class OpenAIService:
         finally:
             if thread.is_alive():
                 request_cancel.set()
-                self.manager.cancel()
+                parallel = 1
+                if self.config is not None and alias in self.config.models and self.config.models[alias].runtime is not None:
+                    parallel = self.config.models[alias].runtime.parallel
+                if parallel > 1 and hasattr(self.manager, "cancel_request"):
+                    self.manager.cancel_request(request_cancel)
+                else:
+                    self.manager.cancel()
                 if queue_ticket is not None and not queue_ticket.started.is_set():
                     self.manager.cancel_reservation(queue_ticket)
                 await asyncio.to_thread(thread.join)
@@ -309,7 +391,24 @@ class OpenAIService:
         self.preflight_alias(alias, request.tools, request.sampling)
         sampling = self._sampling(alias, request.sampling)
         payload = self._chat_payload(request, alias, sampling, stream=True)
-        return self._stream(alias, lambda runtime: runtime.stream("/v1/chat/completions", payload), sampling["max_tokens"], queue_ticket)
+        native_tool_definitions = self._native_tool_definitions(alias, request)
+
+        def start_stream(runtime: Any, cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
+            upstream = (
+                runtime.stream("/v1/chat/completions", payload, cancel_event=cancel_event)
+                if isinstance(runtime, LlamaRuntime)
+                else runtime.stream("/v1/chat/completions", payload)
+            )
+            if native_tool_definitions is not None:
+                return transform_native_tool_stream(upstream, *native_tool_definitions)
+            return upstream
+
+        return self._stream(
+            alias,
+            start_stream,
+            sampling["max_tokens"],
+            queue_ticket,
+        )
 
     def stream_text_completion(
         self,
@@ -317,14 +416,23 @@ class OpenAIService:
         queue_ticket: QueueTicket | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         alias = self.resolve_alias(request.model)
-        self.preflight_alias(alias, sampling=request.sampling)
+        self.preflight_alias(alias, sampling=request.sampling, for_completions=True)
         sampling = self._sampling(alias, request.sampling)
         payload = self._completion_payload(request, alias, sampling, stream=True)
-        return self._stream(alias, lambda runtime: runtime.stream("/v1/completions", payload), sampling["max_tokens"], queue_ticket)
 
-    def reserve_generation(self) -> QueueTicket | None:
+        def start_stream(runtime: Any, cancel_event: threading.Event) -> Iterator[dict[str, Any]]:
+            if isinstance(runtime, LlamaRuntime):
+                return runtime.stream("/v1/completions", payload, cancel_event=cancel_event)
+            return runtime.stream("/v1/completions", payload)
+
+        return self._stream(alias, start_stream, sampling["max_tokens"], queue_ticket)
+
+    def reserve_generation(self, alias: str | None = None) -> QueueTicket | None:
         self.require_ready()
-        return self.manager.reserve_generation()
+        try:
+            return self.manager.reserve_generation(alias)
+        except TypeError:
+            return self.manager.reserve_generation()
 
     def cancel_reservation(self, ticket: QueueTicket | None) -> None:
         if self.manager is not None:

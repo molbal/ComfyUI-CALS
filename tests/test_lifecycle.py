@@ -165,6 +165,8 @@ def test_reuses_runtime_and_switch_unloads_old_pair(tmp_path: Path) -> None:
     assert manager.active_alias == "draft"
 
 
+
+
 def test_patcher_contract_and_explicit_unload(tmp_path: Path) -> None:
     manager, model_management, runtimes = make_manager(tmp_path)
     with manager.inference("target"):
@@ -333,4 +335,58 @@ def test_free_flag_wakes_worker_after_active_cals_ticket(tmp_path: Path) -> None
     assert not worker.is_alive()
     assert result == [None]
     assert prompt_server.prompt_queue.get_flags() == {"unload_models": True}
+    coordinator.close()
+
+
+def test_parallel_two_streams_run_concurrently_before_workflow_unloads(tmp_path: Path) -> None:
+    prompt_server = FakePromptServer()
+    coordinator = PromptQueueCoordinator(prompt_server)
+    config, paths = make_config(tmp_path, parallel=2)
+    model_management = FakeModelManagement()
+    runtimes: list[FakeRuntime] = []
+
+    def factory(config: Any, alias: str, paths: Any, startup: Any) -> FakeRuntime:
+        runtime = FakeRuntime(alias, sum(path.stat().st_size for path in paths.values()))
+        runtimes.append(runtime)
+        return runtime
+
+    manager = RuntimeManager(config, paths, factory, model_management, coordinator)
+
+    t1 = manager.reserve_generation("target")
+    t2 = manager.reserve_generation("target")
+    workflow_id = "workflow-after-parallel"
+    prompt_server.prompt_queue.put(
+        (prompt_server.number, workflow_id, {"1": {"class_type": "KSampler"}}, {}, ["1"], {})
+    )
+    prompt_server.number += 1
+    assert t1 is not None and t2 is not None
+
+    both_active = threading.Barrier(2, timeout=5)
+    workflow_dequeued = threading.Event()
+    workflow_items: list[Any] = []
+
+    def queue_worker() -> None:
+        item = prompt_server.prompt_queue.get(timeout=5)
+        workflow_items.append(item)
+        workflow_dequeued.set()
+
+    def stream_worker(ticket: Any) -> None:
+        with manager.inference("target", queue_ticket=ticket):
+            both_active.wait()
+            assert not workflow_dequeued.is_set()
+
+    qt = threading.Thread(target=queue_worker)
+    w1 = threading.Thread(target=stream_worker, args=(t1,))
+    w2 = threading.Thread(target=stream_worker, args=(t2,))
+    qt.start()
+    w1.start()
+    w2.start()
+    w1.join(timeout=5)
+    w2.join(timeout=5)
+    qt.join(timeout=5)
+
+    assert workflow_dequeued.is_set()
+    assert workflow_items[0][0][1] == workflow_id
+    assert len(runtimes) == 1
+    assert runtimes[0].closed
     coordinator.close()

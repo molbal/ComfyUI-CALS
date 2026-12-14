@@ -37,6 +37,8 @@ class ChatCompletionRequest:
     sampling: dict[str, Any]
     tools: list[dict[str, Any]] | None
     tool_choice: str | dict[str, Any] | None
+    reasoning_effort: str | None = None
+    chat_template_kwargs: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -284,6 +286,16 @@ def parse_chat_request(payload: dict[str, Any]) -> ChatCompletionRequest:
             raise ValueError("Each message must have a non-empty string 'role'.")
         normalized.append(dict(message))
     tools, tool_choice = _tools(payload)
+    reasoning_effort = payload.get("reasoning_effort")
+    if reasoning_effort is not None:
+        if not isinstance(reasoning_effort, str) or not reasoning_effort.strip():
+            raise ValueError("Field 'reasoning_effort' must be a non-empty string.")
+        reasoning_effort = reasoning_effort.strip()
+    chat_template_kwargs = payload.get("chat_template_kwargs")
+    if chat_template_kwargs is not None:
+        if not isinstance(chat_template_kwargs, dict):
+            raise ValueError("Field 'chat_template_kwargs' must be an object.")
+        chat_template_kwargs = dict(chat_template_kwargs)
     return ChatCompletionRequest(
         messages=normalized,
         model=_model(payload),
@@ -291,6 +303,8 @@ def parse_chat_request(payload: dict[str, Any]) -> ChatCompletionRequest:
         sampling=_sampling(payload),
         tools=tools,
         tool_choice=tool_choice,
+        reasoning_effort=reasoning_effort,
+        chat_template_kwargs=chat_template_kwargs,
     )
 
 

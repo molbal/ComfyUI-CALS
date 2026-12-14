@@ -26,15 +26,12 @@ def _build_service(prompt_server: Any) -> tuple[OpenAIService, str]:
     try:
         config = load_config()
         paths = resolve_model_paths(config)
-        if config.models[config.server.default_model].runner == "llama_server":
-            validate_llama_server_install(config)
+        validate_llama_server_install(config)
         manager = RuntimeManager(
             config,
             paths,
             queue_coordinator=PromptQueueCoordinator(prompt_server),
         )
-        if config.models[config.server.default_model].runner == "vllm":
-            manager.preflight(config.server.default_model)
         return OpenAIService(config, paths, manager), config.server.prefix
     except Exception as error:
         logger.error("CALS startup validation failed: %s", error)

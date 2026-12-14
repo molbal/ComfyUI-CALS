@@ -1,106 +1,280 @@
 version: 2
 
+allow_external_models: true
+
 server:
   prefix: /cals
-  default_model: qwen3-8b
+  default_model: qwen4-35b-a3b
 
-# Set this to one exact installed stock llama-server executable. CALS never
-# searches PATH or falls back to llama-cli, llama-cpp-python, or router mode.
 llama_server:
-  executable: 'C:\llama.cpp\build\bin\llama-server.exe'
+  executable: /workspace/llama.cpp/build/bin/llama-server
   startup_timeout: 300
   shutdown_timeout: 30
 
+rusting_strata:
+  executable: /workspace/RustingStrata/target/release/rustingstrata
+  startup_timeout: 300
+  shutdown_timeout: 30
+  vram_margin_mib: 512
+
 models:
-  qwen3-8b:
-    file: Qwen3-8B-Q4_K_M.gguf
+  qwen4-35b-a3b:
+    runner: rusting_strata
+    file: llama-models/qwen4/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+    ple: llama-models/qwen4/Qwen4-35B-A3B-engram-Q8_0.gguf_file
     chat_format: null
+    native_tools: true
+    native_tool_format: qwen_gguf
+    multimodal:
+      projector: llama-models/qwen4/mmproj-BF16.gguf
+      use_gpu: false
     runtime:
-      n_ctx: 24576
+      n_ctx: 262144
+      parallel: 1
+      kv_unified: true
+      numa_node: 1
       n_gpu_layers: -1
+      n_cpu_moe: 15
+      moe_cache_mib: 1536
+      moe_cache_cpu_share: 0.70
       main_gpu: 0
       n_batch: 2048
       n_ubatch: 512
-      n_threads: null
-      n_threads_batch: null
+      n_threads: 10
+      n_threads_batch: 10
       flash_attn: true
       offload_kqv: true
-      use_mmap: true
+      use_mmap: false
       use_mlock: false
-      type_k: null
-      type_v: null
+      lazy_mode: off
+      tensor_overrides:
+        - per_layer_token_embd=CPU
+      type_k: q8_0
+      type_v: q8_0
       verbose: false
     sampling:
-      temperature: 0.6
-      top_p: 0.9
+      temperature: 1.0
+      top_p: 0.95
       top_k: 20
       min_p: 0.0
       typical_p: 1.0
-      repeat_penalty: 1.05
+      repeat_penalty: 1.0
       repeat_last_n: 64
       presence_penalty: 0.0
       frequency_penalty: 0.0
       seed: null
-      max_tokens: 8192
+      max_tokens: 32768
+      max_output_tokens: 262144
       stop: []
     speculative:
-      mode: draft_model
-      model: qwen3-0.6b
-      num_pred_tokens: 4
-      min_pred_tokens: 0
-      min_probability: 0.0
-      max_ngram_size: 2
-      top_k: 1
-      n_gpu_layers: -1
-      device: null
-      type_k: null
-      type_v: null
+      mode: draft_mtp
+      num_pred_tokens: 2
 
-  qwen3-0.6b:
-    file: Qwen3-0.6B-BF16.gguf
+  qwen4-35b-a3b-maxctx:
+    runner: llama_server
+    file: llama-models/qwen4/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+    ple: llama-models/qwen4/Qwen4-35B-A3B-engram-Q8_0.gguf_file
     chat_format: null
+    native_tools: true
+    native_tool_format: qwen_gguf
+    multimodal:
+      projector: llama-models/qwen4/mmproj-BF16.gguf
+      use_gpu: false
     runtime:
-      n_ctx: 24576
+      n_ctx: 512000
+      parallel: 2
+      kv_unified: true
+      numa_node: 1
       n_gpu_layers: -1
+      n_cpu_moe: 28
+      moe_cache_mib: 1536
+      moe_cache_cpu_share: 0.70
       main_gpu: 0
       n_batch: 2048
       n_ubatch: 512
-      n_threads: null
-      n_threads_batch: null
+      n_threads: 10
+      n_threads_batch: 10
       flash_attn: true
       offload_kqv: true
-      use_mmap: true
+      use_mmap: false
       use_mlock: false
-      type_k: null
-      type_v: null
+      lazy_mode: off
+      tensor_overrides:
+        - per_layer_token_embd=CPU
+      type_k: q8_0
+      type_v: q8_0
       verbose: false
+    sampling:
+      temperature: 1.0
+      top_p: 0.95
+      top_k: 20
+      min_p: 0.0
+      typical_p: 1.0
+      repeat_penalty: 1.0
+      repeat_last_n: 64
+      presence_penalty: 0.0
+      frequency_penalty: 0.0
+      seed: null
+      max_tokens: 65536
+      max_output_tokens: 393216
+      stop: []
     speculative:
-      mode: off
+      mode: draft_mtp
+      num_pred_tokens: 2
 
-# Optional Linux/WSL2 vLLM profile. CALS does not install, modify, or download
-# the profile, its patched environment, OCI image, or Qwen/DFlash2 artifacts.
-# Keep the existing llama_server configuration above unchanged.
-#
-#  qwen38-27b:
-#    runner: vllm
-#    vllm:
-#      profile: syv_qwen38_single
-#      profile_root: /opt/qwen38-27b-rtx3090
-#      launcher: single-user/start_qwen.sh
-#      model_root: /workspace/storage-tmp/llama-models
-#      model_dir: Qwen3.8-27B-W4A16-AutoRound-fast
-#      dflash_dir: Qwen3.8-27B-DFlash2-W4A16
-#      profile_revision: 8d09ec58eb8d7093b1b52591600e90df7f557b7c
-#      speculative_mode: dflash2
-#      context_profile: fast
-#      prefix_cache: true
-#      tools: true
-#      vision: false
-#      gpu_memory_utilization: 0.93
-#      max_sequences: 8
-#      resident_bytes: 25769803776
-#      startup_timeout: 900
-#      shutdown_timeout: 60
-#    sampling:
-#      min_p: 0
-#      max_tokens: 2048
+  qwen4-35b-a3b-fastvision:
+    runner: rusting_strata
+    file: llama-models/qwen4/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+    ple: llama-models/qwen4/Qwen4-35B-A3B-engram-Q8_0.gguf_file
+    chat_format: null
+    native_tools: true
+    native_tool_format: qwen_gguf
+    multimodal:
+      projector: llama-models/qwen4/mmproj-BF16.gguf
+      use_gpu: true
+    runtime:
+      n_ctx: 196608
+      parallel: 1
+      kv_unified: true
+      numa_node: 1
+      n_gpu_layers: -1
+      n_cpu_moe: 14
+      moe_cache_mib: 1536
+      moe_cache_cpu_share: 0.70
+      main_gpu: 0
+      n_batch: 2048
+      n_ubatch: 512
+      n_threads: 10
+      n_threads_batch: 10
+      flash_attn: true
+      offload_kqv: true
+      use_mmap: false
+      use_mlock: false
+      lazy_mode: off
+      tensor_overrides:
+        - per_layer_token_embd=CPU
+      type_k: q8_0
+      type_v: q8_0
+      verbose: false
+    sampling:
+      temperature: 1.0
+      top_p: 0.95
+      top_k: 20
+      min_p: 0.0
+      typical_p: 1.0
+      repeat_penalty: 1.0
+      repeat_last_n: 64
+      presence_penalty: 0.0
+      frequency_penalty: 0.0
+      seed: null
+      max_tokens: 32768
+      max_output_tokens: 196608
+      stop: []
+    speculative:
+      mode: draft_mtp
+      num_pred_tokens: 2
+
+  qwen4-35b-a3b-ub-fastvision:
+    runner: rusting_strata
+    file: llama-models/qwen4unbound/Q4_K_M/Qwen4-35B-A3B-Unbound-Q4_K_M-00001-of-00002.gguf
+    ple: llama-models/qwen4/Qwen4-35B-A3B-engram-Q8_0.gguf_file
+    chat_format: null
+    native_tools: true
+    native_tool_format: qwen_gguf
+    multimodal:
+      projector: llama-models/qwen4/mmproj-BF16.gguf
+      use_gpu: true
+    runtime:
+      n_ctx: 128000
+      parallel: 1
+      kv_unified: true
+      numa_node: 1
+      n_gpu_layers: -1
+      n_cpu_moe: 14
+      moe_cache_mib: 1536
+      moe_cache_cpu_share: 0.70
+      main_gpu: 0
+      n_batch: 2048
+      n_ubatch: 512
+      n_threads: 10
+      n_threads_batch: 10
+      flash_attn: true
+      offload_kqv: true
+      use_mmap: false
+      use_mlock: false
+      lazy_mode: off
+      tensor_overrides:
+        - per_layer_token_embd=CPU
+      type_k: q8_0
+      type_v: q8_0
+      verbose: false
+    sampling:
+      temperature: 1.0
+      top_p: 0.95
+      top_k: 20
+      min_p: 0.0
+      typical_p: 1.0
+      repeat_penalty: 1.0
+      repeat_last_n: 64
+      presence_penalty: 0.0
+      frequency_penalty: 0.0
+      seed: null
+      max_tokens: 32768
+      max_output_tokens: 128000
+      stop: []
+    speculative:
+      mode: draft_mtp
+      num_pred_tokens: 2
+
+  qwen4-35b-a3b-ub-longctx:
+    runner: rusting_strata
+    file: llama-models/qwen4unbound/Q4_K_M/Qwen4-35B-A3B-Unbound-Q4_K_M-00001-of-00002.gguf
+    ple: llama-models/qwen4/Qwen4-35B-A3B-engram-Q8_0.gguf_file
+    chat_format: null
+    native_tools: true
+    native_tool_format: qwen_gguf
+    multimodal:
+      projector: llama-models/qwen4/mmproj-BF16.gguf
+      use_gpu: false
+    runtime:
+      n_ctx: 512000
+      parallel: 1
+      kv_unified: true
+      numa_node: 1
+      vram_margin_mib: 2560
+      n_gpu_layers: -1
+      n_cpu_moe: 14
+      moe_cache_mib: 1536
+      moe_cache_cpu_share: 0.70
+      main_gpu: 0
+      n_batch: 2048
+      n_ubatch: 512
+      n_threads: 10
+      n_threads_batch: 10
+      flash_attn: true
+      offload_kqv: true
+      use_mmap: false
+      use_mlock: false
+      lazy_mode: off
+      tensor_overrides:
+        - per_layer_token_embd=CPU
+      type_k: q8_0
+      type_v: q8_0
+      verbose: false
+    sampling:
+      temperature: 1.0
+      top_p: 0.95
+      top_k: 20
+      min_p: 0.0
+      typical_p: 1.0
+      repeat_penalty: 1.0
+      repeat_last_n: 64
+      presence_penalty: 0.0
+      frequency_penalty: 0.0
+      seed: null
+      max_tokens: 65536
+      max_output_tokens: 393216
+      stop: []
+    speculative:
+      mode: draft_mtp
+      num_pred_tokens: 2

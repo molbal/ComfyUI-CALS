@@ -199,14 +199,39 @@ class OpenAIService:
         normalized["model"] = alias
         return normalized
 
-    def _observe_usage(self, endpoint: str, alias: str, response: Mapping[str, Any]) -> None:
+    @staticmethod
+    def _token_counts(response: Mapping[str, Any]) -> dict[str, int]:
+        """Token counts per kind, from upstream `usage` or llama-server `timings`.
+
+        llama-server reports `usage` on non-streaming responses and on the final
+        stream chunk. Its `timings` carry the same totals as token counts, so
+        they cover responses that omit `usage`.
+        """
+        counts: dict[str, int] = {}
         usage = response.get("usage")
-        if not isinstance(usage, Mapping):
-            return
-        for kind, key in (("prompt", "prompt_tokens"), ("completion", "completion_tokens")):
-            value = usage.get(key)
-            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-                self.metrics.observe_tokens(endpoint=endpoint, model=alias, kind=kind, count=value)
+        if isinstance(usage, Mapping):
+            for kind, key in (("prompt", "prompt_tokens"), ("completion", "completion_tokens")):
+                value = usage.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                    counts[kind] = value
+            details = usage.get("prompt_tokens_details")
+            if isinstance(details, Mapping) and "cached" not in counts:
+                value = details.get("cached_tokens")
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                    counts["cached"] = value
+        timings = response.get("timings")
+        if isinstance(timings, Mapping):
+            for kind, key in (("prompt", "prompt_n"), ("cached", "cache_n"), ("completion", "predicted_n")):
+                if kind in counts:
+                    continue
+                value = timings.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                    counts[kind] = value
+        return counts
+
+    def _observe_usage(self, endpoint: str, alias: str, response: Mapping[str, Any]) -> None:
+        for kind, count in self._token_counts(response).items():
+            self.metrics.observe_tokens(endpoint=endpoint, model=alias, kind=kind, count=count)
         timings = response.get("timings")
         if isinstance(timings, Mapping):
             prompt_ms = timings.get("prompt_ms")
@@ -338,6 +363,7 @@ class OpenAIService:
         create: Callable[[Any], Iterator[dict[str, Any]]],
         max_tokens: int,
         queue_ticket: QueueTicket | None,
+        endpoint: str,
     ) -> AsyncIterator[dict[str, Any]]:
         self.require_ready()
         loop = asyncio.get_running_loop()
@@ -361,6 +387,8 @@ class OpenAIService:
                     try:
                         first_chunk_at: float | None = None
                         for chunk in create(runtime, active_cancel):
+                            if isinstance(chunk, Mapping):
+                                self._observe_usage(endpoint, alias, chunk)
                             if first_chunk_at is None:
                                 first_chunk_at = time.monotonic()
                                 logger.info(
@@ -440,6 +468,7 @@ class OpenAIService:
             start_stream,
             sampling["max_tokens"],
             queue_ticket,
+            "chat_completions",
         )
 
     def stream_text_completion(
@@ -457,7 +486,7 @@ class OpenAIService:
                 return runtime.stream("/v1/completions", payload, cancel_event=cancel_event)
             return runtime.stream("/v1/completions", payload)
 
-        return self._stream(alias, start_stream, sampling["max_tokens"], queue_ticket)
+        return self._stream(alias, start_stream, sampling["max_tokens"], queue_ticket, "completions")
 
     def reserve_generation(self, alias: str | None = None) -> QueueTicket | None:
         self.require_ready()

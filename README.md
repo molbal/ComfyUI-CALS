@@ -305,9 +305,15 @@ Prometheus, Grafana Agent, or similar collectors.
 | `cals_model_loaded` | gauge | `alias` | 1 when the alias is the loaded runner, else 0 |
 | `cals_requests_total` | counter | `endpoint`, `model`, `status` | HTTP requests by endpoint, alias, and status |
 | `cals_request_seconds_request` | summary | `endpoint`, `model` | Request duration quantiles (0.5, 0.9, 0.99) |
-| `cals_tokens_total` | counter | `endpoint`, `model`, `kind` | Prompt and completion tokens from upstream `usage` |
+| `cals_tokens_total` | counter | `endpoint`, `model`, `kind` | Token counts per alias; `kind` is `prompt`, `completion`, or `cached` |
 | `cals_request_timing_seconds` | summary | `endpoint`, `model`, `phase` | Prompt and generation phase durations from upstream `timings` |
 | `cals_failures_total` | counter | `endpoint`, `model`, `error_type` | Exceptions raised while handling chat/completions |
+
+Token counts come from `usage` on non-streaming responses and from the final
+chunk of streaming responses, so both `stream: false` and `stream: true`
+requests are counted. When `usage` is absent, counts fall back to the
+llama-server `timings` block. Both runners are covered: `llama_server` and
+`rusting_strata`.
 
 Scrape example:
 
@@ -324,8 +330,10 @@ Example queries:
 
 ```promql
 rate(cals_requests_total[5m])
-histogram_quantile(0.9, rate(cals_request_seconds_request[5m]))
+cals_request_seconds_request{quantile="0.9"}
 rate(cals_tokens_total{kind="completion"}[5m])
+sum by (model) (rate(cals_tokens_total{kind="prompt"}[5m]))
+sum by (model) (rate(cals_tokens_total{kind="completion"}[5m]))
 cals_model_loaded
 ```
 

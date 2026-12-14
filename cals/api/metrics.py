@@ -81,7 +81,6 @@ class MetricsRegistry:
             for (endpoint, model), durations in sorted(self._request_seconds.items()):
                 if not durations:
                     continue
-                count = len(durations)
                 total = sum(durations)
                 labels = ",".join((self._label("endpoint", endpoint), self._label("model", model)))
                 lines.append(
@@ -96,7 +95,7 @@ class MetricsRegistry:
                     f'cals_request_seconds_request{{{labels},quantile="0.99"}} '
                     f"{_quantile(durations, 0.99):.6f}"
                 )
-                lines.append(f'cals_request_seconds_request{{{labels}}} sum={total:.6f} count={count}')
+                lines.append(f'cals_request_seconds_request{{{labels}}} {total:.6f}')
 
             lines.append("# HELP cals_tokens_total Token counts by endpoint, model, and kind.")
             lines.append("# TYPE cals_tokens_total counter")
@@ -115,7 +114,6 @@ class MetricsRegistry:
             for (endpoint, model, phase), values in sorted(self._timings.items()):
                 if not values:
                     continue
-                count = len(values)
                 total = sum(values)
                 labels = ",".join(
                     (
@@ -132,7 +130,7 @@ class MetricsRegistry:
                     f'cals_request_timing_seconds{{{labels},quantile="0.9"}} '
                     f"{_quantile(values, 0.9):.6f}"
                 )
-                lines.append(f'cals_request_timing_seconds{{{labels}}} sum={total:.6f} count={count}')
+                lines.append(f'cals_request_timing_seconds{{{labels}}} {total:.6f}')
 
             lines.append("# HELP cals_failures_total Failures by endpoint, model, and error type.")
             lines.append("# TYPE cals_failures_total counter")
